@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ps5-screenshot-mcp"
+version = "0.1.0"   # igual a PS5_SHOTD_VERSION em src/protocol.h; o GitHub confere
+description = "Servidor MCP para capturar screenshots ao vivo em um PS5 desbloqueado via libSceAvcap2"
+readme = "README.md"
+license = "GPL-3.0-only"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.4,<3",
+    "pillow>=10.0.0",
+    "av>=13.0.0",
+]
+
+[project.optional-dependencies]
+hdr = ["imagecodecs>=2024.1.1"]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.urls]
+Repository = "https://github.com/renan-marcel/ps5-screen-mcp"
+
+[project.scripts]
+ps5-screenshot-mcp = "ps5_screenshot_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

@@ -1,0 +1,12 @@
+.cache/
+build/
+dist/
+out/
+evidencias/
+*.egg-info/
+ps5-shotd.elf
+__pycache__/
+.venv/
+mcp/.venv/
+mcp/.pytest_cache/
+.pytest_cache/

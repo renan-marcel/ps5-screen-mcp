@@ -1,0 +1,82 @@
+# Testa e gera o ps5-shotd.elf e o pacote do servidor MCP. Uma tag vX.Y.Z também publica uma release.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Conferir as versões
+        run: |
+          version="$(sed -n 's/^#define PS5_SHOTD_VERSION "\(.*\)"$/\1/p' src/protocol.h)"
+          mcp="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' mcp/pyproject.toml)"
+          if [ -z "$version" ] || [ "$mcp" != "$version" ]; then
+            echo "::error::mcp/pyproject.toml está na versão '$mcp', mas src/protocol.h está na '$version'."
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::A tag é $GITHUB_REF_NAME, mas src/protocol.h está na versão $version."
+            exit 1
+          fi
+
+      - name: Baixar o SDK
+        run: |
+          ref="$(tr -d '\r\n' < docker/sdk.ref)"
+          mkdir -p .cache
+          git init -q "$RUNNER_TEMP/ps5debug-NG"
+          git -C "$RUNNER_TEMP/ps5debug-NG" fetch -q --depth 1 https://github.com/Pharaoh2k/ps5debug-NG.git "$ref"
+          git -C "$RUNNER_TEMP/ps5debug-NG" archive --format=tar -o "$PWD/.cache/sdk.tar" "$ref:ps5-payload-sdk"
+
+      - name: Testar e compilar
+        run: docker build --progress=plain --target out --output type=local,dest=out -f docker/Dockerfile .
+
+      - name: Gerar SHA-256
+        working-directory: out
+        run: |
+          mv dist/*.whl .
+          sha256sum ps5-shotd.elf ./*.whl | sed 's| \./| |' | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ps5-screen-mcp
+          path: |
+            out/ps5-shotd.elf
+            out/*.whl
+            out/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Publicar a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name ps5-screen-mcp --dir out
+          gh release create "$GITHUB_REF_NAME" out/ps5-shotd.elf out/*.whl out/SHA256SUMS \
+            --verify-tag --title "ps5-screen-mcp $GITHUB_REF_NAME" --generate-notes

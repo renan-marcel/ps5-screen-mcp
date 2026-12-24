@@ -1,0 +1,10 @@
+*
+!Makefile
+!src
+!tests
+!mcp
+!.cache/sdk.tar
+**/__pycache__
+**/*.egg-info
+**/.venv
+**/.pytest_cache
