@@ -330,8 +330,10 @@ def extract_frames(
             for i in range(target_count)
         ]
 
-    # Para cada slot alvo, guarda o frame decodificado mais próximo (err, frame_idx, ts_sec, pil)
-    best: list[tuple[float, int, float, Image.Image] | None] = [None] * len(targets)
+    # Para cada slot alvo, guarda apenas a referência do VideoFrame mais próximo
+    # (evita conversão YUV->RGB nos frames intermediários de clipes longos em 60fps).
+    best: list[tuple[float, int, float, av.VideoFrame] | None] = [None] * len(targets)
+    selected_pils: list[tuple[float, Image.Image]] = []
 
     with av.open(info.video_path, mode="r") as container:
         stream = container.streams.video[0]
@@ -362,31 +364,29 @@ def extract_frames(
             else:
                 ts_sec = frame_idx * fallback_dt
 
-            # Evita alocar PIL fora da vizinhança relevante
-            pil_cache: Image.Image | None = None
             for slot_idx, target_ts in enumerate(targets):
                 err = abs(ts_sec - target_ts)
                 cur = best[slot_idx]
                 if cur is None or err < cur[0]:
-                    if pil_cache is None:
-                        pil_cache = frame.to_image().convert("RGB")
-                    best[slot_idx] = (err, frame_idx, ts_sec, pil_cache)
+                    best[slot_idx] = (err, frame_idx, ts_sec, frame)
 
             frame_idx += 1
             if ts_sec > eff_end + 0.5 and all(slot is not None for slot in best):
                 break
 
-    # Deduplica frames idênticos mantendo ordem temporal
-    extracted: list[ExtractedFrame] = []
-    seen_indices: set[int] = set()
-    for slot in best:
-        if slot is None:
-            continue
-        _, f_idx, ts_sec, raw_pil = slot
-        if f_idx in seen_indices:
-            continue
-        seen_indices.add(f_idx)
+        # Converte para PIL apenas os <= max_frames vencedores (deduplicados)
+        seen_indices: set[int] = set()
+        for slot in best:
+            if slot is None:
+                continue
+            _, f_idx, ts_sec, win_frame = slot
+            if f_idx in seen_indices:
+                continue
+            seen_indices.add(f_idx)
+            selected_pils.append((ts_sec, win_frame.to_image().convert("RGB")))
 
+    extracted: list[ExtractedFrame] = []
+    for ts_sec, raw_pil in selected_pils:
         orig_w, orig_h = raw_pil.size
         resized = _resize_proportional(raw_pil, max_width)
         final_pil = (
