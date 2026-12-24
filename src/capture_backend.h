@@ -2,6 +2,8 @@
 #ifndef PS5_SHOTD_CAPTURE_BACKEND_H
 #define PS5_SHOTD_CAPTURE_BACKEND_H
 
+#include <signal.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -52,5 +54,21 @@ uint32_t capture_backend_capture_h264(uint32_t timeout_ms,
                                       size_t *out_len,
                                       char *detail_buf,
                                       size_t detail_size);
+
+/*
+ * Stream 1920x1080 Annex-B H.264 frames directly from libSceAvcap2 over TCP:
+ *   1) ShotHeader (data_len == 0, format == SHOT_FMT_H264) + "avcap2_stream.h264"
+ *   2) Repeated StreamFrameHeader (16 bytes) + H.264 Annex-B bytes
+ *   3) Final StreamFrameHeader with data_len == 0 on clean STOP or max_sec watchdog
+ *
+ * Always tears down Avcap2 and releases ResourceArbitrator 180 before returning.
+ * Sets *header_sent = true once the initial ShotHeader has been written.
+ */
+uint32_t capture_backend_stream_h264(int client_fd,
+                                     uint32_t max_sec,
+                                     const volatile sig_atomic_t *running_flag,
+                                     bool *header_sent,
+                                     char *detail_buf,
+                                     size_t detail_size);
 
 #endif /* PS5_SHOTD_CAPTURE_BACKEND_H */

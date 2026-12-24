@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
@@ -36,8 +37,8 @@ sleep_ms(uint32_t ms) {
     usleep((useconds_t)ms * 1000U);
 }
 
-static int
-send_all(int fd, const void *buf, size_t len) {
+int
+photo_watcher_send_all(int fd, const void *buf, size_t len) {
     const uint8_t *ptr = (const uint8_t *)buf;
     size_t sent = 0;
 
@@ -55,6 +56,53 @@ send_all(int fd, const void *buf, size_t len) {
         sent += (size_t)n;
     }
     return 0;
+}
+
+static int
+send_all(int fd, const void *buf, size_t len) {
+    return photo_watcher_send_all(fd, buf, len);
+}
+
+bool
+shot_parse_stream_max_sec(const char *args, uint32_t *out_max_sec) {
+    if (!out_max_sec) {
+        return false;
+    }
+    if (!args) {
+        *out_max_sec = PS5_STREAM_DEFAULT_SEC;
+        return true;
+    }
+
+    const char *p = args;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p == '\0') {
+        *out_max_sec = PS5_STREAM_DEFAULT_SEC;
+        return true;
+    }
+    if (!isdigit((unsigned char)*p)) {
+        return false;
+    }
+
+    errno = 0;
+    char *end = NULL;
+    unsigned long val = strtoul(p, &end, 10);
+    if (errno == ERANGE || end == p) {
+        return false;
+    }
+    while (*end == ' ' || *end == '\t') {
+        end++;
+    }
+    if (*end != '\0') {
+        return false;
+    }
+    if (val < 1UL || val > (unsigned long)PS5_STREAM_MAX_SEC) {
+        return false;
+    }
+
+    *out_max_sec = (uint32_t)val;
+    return true;
 }
 
 ShotFormat

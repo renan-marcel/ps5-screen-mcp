@@ -1,0 +1,361 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Gerenciador de gravação assíncrona de tela do PS5 (sessão única + remux MP4 via PyAV)."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import secrets
+import shutil
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+from pathlib import Path
+
+from .client import PS5Error, PS5ShotClient, PS5StreamReader, PS5TimeoutError, ShotStatus
+from .video_proc import VideoInfo, probe_video, remux_h264_to_mp4
+
+
+class RecordingError(RuntimeError):
+    """Erro base de gerenciamento de gravação."""
+
+
+class RecordingActiveError(RecordingError):
+    """Lançado quando uma operação conflita com uma gravação já em andamento."""
+
+
+class RecordingNotActiveError(RecordingError):
+    """Lançado quando não há gravação ativa ou aguardando coleta."""
+
+
+class RecordingState(str, Enum):
+    IDLE = "idle"
+    RECORDING = "recording"
+    STOPPING = "stopping"
+    FINISHED_BY_WATCHDOG = "finished_by_watchdog"
+
+
+@dataclass
+class RecordingSession:
+    recording_id: str
+    label: str | None
+    started_at: str
+    started_mono: float
+    max_duration_sec: int
+    h264_path: Path
+    mp4_path: Path
+    stream: PS5StreamReader
+    state: RecordingState = RecordingState.RECORDING
+    frames_received: int = 0
+    bytes_received: int = 0
+    last_pts_us: int = 0
+    frame_timestamps_us: list[int] = field(default_factory=list)
+    task: asyncio.Task[None] | None = None
+    error: Exception | None = None
+    finished_mono: float | None = None
+    discard_on_finish: bool = False
+    stop_requested_by_client: bool = False
+
+
+@dataclass(frozen=True)
+class RecordingResult:
+    recording_id: str
+    label: str | None
+    video_path: str
+    saved_local_path: str | None
+    frames_received: int
+    bytes_received: int
+    elapsed_sec: float
+    finished_by_watchdog: bool
+    video_info: VideoInfo
+
+
+def _sanitize_label(label: str | None) -> str:
+    if not label:
+        return ""
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", label.strip()).strip("_")
+    return cleaned[:32]
+
+
+def _safe_unlink(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+class RecordingManager:
+    """Mantém no máximo 1 sessão de gravação ativa por servidor MCP."""
+
+    def __init__(self) -> None:
+        self._session: RecordingSession | None = None
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
+
+    def has_active_recording(self) -> bool:
+        return (
+            self._session is not None
+            and self._session.state in (RecordingState.RECORDING, RecordingState.STOPPING)
+        )
+
+    def active_recording_id(self) -> str | None:
+        if self._session is None:
+            return None
+        return self._session.recording_id
+
+    async def start(
+        self,
+        client: PS5ShotClient,
+        clips_dir: Path,
+        *,
+        max_duration_sec: int = 30,
+        label: str | None = None,
+    ) -> dict[str, object]:
+        """Abre STREAM no PS5 e inicia captura contínua em background."""
+        async with self._get_lock():
+            if self.has_active_recording():
+                assert self._session is not None
+                raise RecordingActiveError(
+                    f"Já existe uma gravação em andamento (recording_id={self._session.recording_id}). "
+                    "Use ps5_stop_recording ou ps5_cancel_recording antes de iniciar outra."
+                )
+
+            clips_dir.mkdir(parents=True, exist_ok=True)
+            now_utc = datetime.now(timezone.utc)
+            ts_tag = now_utc.strftime("%Y%m%d_%H%M%S")
+            rand_tag = secrets.token_hex(3)
+            label_slug = _sanitize_label(label)
+            rec_id = f"rec_{ts_tag}_{rand_tag}"
+            stem = f"{rec_id}_{label_slug}" if label_slug else rec_id
+
+            h264_path = clips_dir / f"{stem}.h264"
+            mp4_path = clips_dir / f"{stem}.mp4"
+
+            stream = await client.open_stream(max_duration_sec=max_duration_sec)
+            sess = RecordingSession(
+                recording_id=rec_id,
+                label=label,
+                started_at=now_utc.isoformat(),
+                started_mono=time.monotonic(),
+                max_duration_sec=max_duration_sec,
+                h264_path=h264_path,
+                mp4_path=mp4_path,
+                stream=stream,
+                state=RecordingState.RECORDING,
+            )
+            sess.task = asyncio.create_task(
+                self._reader_loop(sess), name=f"ps5-recording-{rec_id}"
+            )
+            self._session = sess
+
+            return {
+                "recording_id": sess.recording_id,
+                "label": sess.label,
+                "started_at": sess.started_at,
+                "max_duration_sec": sess.max_duration_sec,
+                "status": "recording",
+            }
+
+    async def _reader_loop(self, sess: RecordingSession) -> None:
+        frame_timeout = max(10.0, float(sess.max_duration_sec) + 10.0)
+        try:
+            with sess.h264_path.open("wb") as fh:
+                while True:
+                    frame = await sess.stream.read_frame(timeout=frame_timeout)
+                    if frame is None:
+                        break
+                    fh.write(frame.data)
+                    sess.frames_received += 1
+                    sess.bytes_received += len(frame.data)
+                    sess.last_pts_us = frame.pts_us
+                    sess.frame_timestamps_us.append(frame.pts_us)
+        except asyncio.CancelledError:
+            sess.discard_on_finish = True
+            raise
+        except Exception as exc:
+            sess.error = exc
+        finally:
+            await sess.stream.close()
+            sess.finished_mono = time.monotonic()
+
+            if sess.discard_on_finish:
+                _safe_unlink(sess.h264_path)
+                _safe_unlink(sess.mp4_path)
+            elif sess.frames_received > 0:
+                try:
+                    await asyncio.to_thread(
+                        remux_h264_to_mp4,
+                        sess.h264_path,
+                        list(sess.frame_timestamps_us),
+                        sess.mp4_path,
+                    )
+                except Exception as remux_exc:
+                    if sess.error is None:
+                        sess.error = remux_exc
+                finally:
+                    _safe_unlink(sess.h264_path)
+            else:
+                _safe_unlink(sess.h264_path)
+                if sess.error is None:
+                    sess.error = RuntimeError(
+                        "Nenhum frame H.264 foi recebido do PS5 durante a gravação."
+                    )
+
+            if not sess.discard_on_finish and not sess.stop_requested_by_client:
+                sess.state = RecordingState.FINISHED_BY_WATCHDOG
+
+    async def stop(
+        self,
+        *,
+        save_local_path: str | None = None,
+        timeout: float = 15.0,
+    ) -> RecordingResult:
+        """Envia STOP ao PS5 (se ainda gravando), finaliza o MP4 e libera a sessão."""
+        async with self._get_lock():
+            sess = self._session
+            if sess is None or sess.state == RecordingState.IDLE:
+                raise RecordingNotActiveError(
+                    "Nenhuma gravação ativa ou aguardando coleta."
+                )
+
+            finished_by_watchdog = sess.state == RecordingState.FINISHED_BY_WATCHDOG
+            if sess.state == RecordingState.RECORDING:
+                sess.stop_requested_by_client = True
+                sess.state = RecordingState.STOPPING
+                await sess.stream.send_stop(timeout=5.0)
+
+            task = sess.task
+            if task is not None and not task.done():
+                try:
+                    await asyncio.wait_for(task, timeout=timeout)
+                except asyncio.TimeoutError as exc:
+                    task.cancel()
+                    await sess.stream.close()
+                    try:
+                        await task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    self._session = None
+                    raise PS5TimeoutError(
+                        ShotStatus.TIMEOUT,
+                        f"Tempo esgotado finalizando gravação {sess.recording_id} ({timeout:.1f}s)",
+                    ) from exc
+
+            self._session = None
+
+            if not sess.mp4_path.is_file():
+                if sess.error is not None:
+                    if isinstance(sess.error, PS5Error):
+                        raise sess.error
+                    raise RecordingError(f"Falha durante a gravação: {sess.error}") from sess.error
+                raise RecordingError("A gravação encerrou sem produzir arquivo MP4.")
+
+            video_info = await asyncio.to_thread(probe_video, sess.mp4_path)
+
+            saved_path_str: str | None = None
+            if save_local_path:
+                dest = Path(save_local_path).expanduser()
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                await asyncio.to_thread(shutil.copy2, sess.mp4_path, dest)
+                saved_path_str = str(dest.resolve())
+
+            end_mono = sess.finished_mono if sess.finished_mono is not None else time.monotonic()
+            elapsed_sec = max(0.0, end_mono - sess.started_mono)
+
+            return RecordingResult(
+                recording_id=sess.recording_id,
+                label=sess.label,
+                video_path=str(sess.mp4_path.resolve()),
+                saved_local_path=saved_path_str,
+                frames_received=sess.frames_received,
+                bytes_received=sess.bytes_received,
+                elapsed_sec=elapsed_sec,
+                finished_by_watchdog=finished_by_watchdog,
+                video_info=video_info,
+            )
+
+    async def cancel(self) -> dict[str, object]:
+        """Cancela a gravação ativa/pendente, envia STOP ao PS5 e apaga arquivos temporários."""
+        async with self._get_lock():
+            sess = self._session
+            if sess is None or sess.state == RecordingState.IDLE:
+                raise RecordingNotActiveError("Nenhuma gravação ativa para cancelar.")
+
+            sess.discard_on_finish = True
+            sess.stop_requested_by_client = True
+            sess.state = RecordingState.STOPPING
+
+            await sess.stream.send_stop(timeout=3.0)
+            task = sess.task
+            if task is not None and not task.done():
+                try:
+                    await asyncio.wait_for(task, timeout=5.0)
+                except asyncio.TimeoutError:
+                    task.cancel()
+                    try:
+                        await task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+
+            await sess.stream.close()
+            _safe_unlink(sess.h264_path)
+            _safe_unlink(sess.mp4_path)
+            self._session = None
+
+            return {
+                "status": "cancelled",
+                "recording_id": sess.recording_id,
+                "frames_discarded": sess.frames_received,
+            }
+
+    def status(self) -> dict[str, object]:
+        """Retorna estado atual da gravação em tempo real."""
+        sess = self._session
+        if sess is None or sess.state == RecordingState.IDLE:
+            return {"state": RecordingState.IDLE.value}
+
+        now = time.monotonic()
+        end_ref = (
+            sess.finished_mono
+            if sess.state == RecordingState.FINISHED_BY_WATCHDOG and sess.finished_mono is not None
+            else now
+        )
+        elapsed_sec = max(0.0, end_ref - sess.started_mono)
+        remaining_sec = (
+            0.0
+            if sess.state == RecordingState.FINISHED_BY_WATCHDOG
+            else max(0.0, float(sess.max_duration_sec) - elapsed_sec)
+        )
+
+        info: dict[str, object] = {
+            "state": sess.state.value,
+            "recording_id": sess.recording_id,
+            "label": sess.label,
+            "started_at": sess.started_at,
+            "max_duration_sec": sess.max_duration_sec,
+            "elapsed_sec": round(elapsed_sec, 2),
+            "remaining_sec": round(remaining_sec, 2),
+            "frames_received": sess.frames_received,
+            "bytes_received": sess.bytes_received,
+        }
+        if sess.state == RecordingState.FINISHED_BY_WATCHDOG and sess.mp4_path.is_file():
+            info["video_path"] = str(sess.mp4_path.resolve())
+        if sess.error is not None:
+            info["error"] = str(sess.error)
+        return info
+
+    async def shutdown(self) -> None:
+        """Encerra qualquer sessão ativa no shutdown do servidor MCP para liberar o recurso 180."""
+        if self._session is not None:
+            try:
+                await self.cancel()
+            except Exception:
+                self._session = None

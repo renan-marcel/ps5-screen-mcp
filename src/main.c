@@ -155,6 +155,35 @@ handle_capture_cmd(int client_fd, const char *args) {
 }
 
 static void
+handle_stream_cmd(int client_fd, const char *args) {
+    uint32_t max_sec = PS5_STREAM_DEFAULT_SEC;
+    bool header_sent = false;
+    char detail[256];
+    uint32_t rc;
+
+    if (!shot_parse_stream_max_sec(args, &max_sec)) {
+        (void)photo_watcher_send_error(client_fd, SHOT_ERR_INVALID_ARG);
+        return;
+    }
+
+    /* Keep send timeout tight during streaming so a dead peer never holds resource 180 long. */
+    struct timeval tv;
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    (void)setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    detail[0] = '\0';
+    rc = capture_backend_stream_h264(
+        client_fd, max_sec, &g_running, &header_sent, detail, sizeof(detail));
+    if (rc != SHOT_STATUS_OK && !header_sent) {
+        klog_printf("[ps5-shotd] STREAM error=0x%08x (%s)\n", rc, detail);
+        (void)photo_watcher_send_error(client_fd, rc ? rc : SHOT_ERR_INTERNAL);
+        return;
+    }
+    klog_printf("[ps5-shotd] STREAM finished (%s)\n", detail);
+}
+
+static void
 handle_latest_cmd(int client_fd) {
     PhotoEntry latest;
 
@@ -235,6 +264,15 @@ serve_client(int client_fd) {
             }
             const char *args = (line[7] == ' ') ? (line + 8) : "";
             handle_capture_cmd(client_fd, args);
+            break;
+        } else if (strncmp(line, "STREAM", 6) == 0 && (line[6] == '\0' || line[6] == ' ')) {
+            if (!authed) {
+                uint32_t st = pin_is_locked(now_mono_ms()) ? SHOT_ERR_RATE_LIMIT : SHOT_ERR_AUTH;
+                (void)photo_watcher_send_error(client_fd, st);
+                break;
+            }
+            const char *args = (line[6] == ' ') ? (line + 7) : "";
+            handle_stream_cmd(client_fd, args);
             break;
         } else if (strcmp(line, "LATEST") == 0) {
             if (!authed) {
