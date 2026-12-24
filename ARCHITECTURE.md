@@ -1,6 +1,6 @@
 # Arquitetura — `ps5-screen-mcp`
 
-> Documento de referência técnica pensado para onboarding rápido de agentes de IA e desenvolvedores no repositório `renan-marcel/ps5-screen-mcp` (`v0.1.0`).
+> Documento de referência técnica pensado para onboarding rápido de agentes de IA e desenvolvedores no repositório `renan-marcel/ps5-screen-mcp` (`v0.2.0`).
 
 ---
 

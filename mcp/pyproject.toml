@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ps5-screenshot-mcp"
-version = "0.1.0"   # igual a PS5_SHOTD_VERSION em src/protocol.h; o GitHub confere
+version = "0.2.0"   # igual a PS5_SHOTD_VERSION em src/protocol.h; o GitHub confere
 description = "Servidor MCP para capturar screenshots ao vivo em um PS5 desbloqueado via libSceAvcap2"
 readme = "README.md"
 license = "GPL-3.0-only"

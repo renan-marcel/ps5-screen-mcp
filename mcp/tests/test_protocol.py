@@ -93,7 +93,7 @@ def _image_mime(block: ImageContent) -> str:
 
 @dataclass
 class MockPS5State:
-    version: str = "0.1.0"
+    version: str = "0.2.0"
     fw_info: str = "fw=13.60(0x13600007)"
     pin: str = "617333"
     bad_pins: int = 0
@@ -394,7 +394,7 @@ async def test_client_ping_probe_without_pin_and_shutdown_with_pin(mock_ps5: Moc
     open_client = PS5ShotClient("127.0.0.1", mock_ps5.shot_port, mock_ps5.elfldr_port)
 
     ping = await open_client.ping()
-    assert ping.version == "0.1.0"
+    assert ping.version == "0.2.0"
     assert ping.fw_info == "fw=13.60(0x13600007)"
 
     probe = await open_client.probe()

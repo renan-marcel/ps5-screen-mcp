@@ -70,7 +70,7 @@ rodam na nuvem e não alcançam o PS5.
 Instale o [uv](https://docs.astral.sh/uv/getting-started/installation/), que também cuida do Python, e rode:
 
 ```shell
-uv tool install https://github.com/renan-marcel/ps5-screen-mcp/releases/download/v0.1.0/ps5_screenshot_mcp-0.1.0-py3-none-any.whl
+uv tool install https://github.com/renan-marcel/ps5-screen-mcp/releases/download/v0.2.0/ps5_screenshot_mcp-0.2.0-py3-none-any.whl
 uv tool update-shell
 ```
 
@@ -282,7 +282,7 @@ Precisa do Docker Desktop e de uma cópia do [ps5debug-NG](https://github.com/Ph
 ```
 
 No GitHub, a Action **Build** faz o mesmo a cada push na `main` e em pull requests. Para publicar uma release, ajuste a
-versão em `src/protocol.h` e em `mcp/pyproject.toml`, atualize o endereço do `.whl` neste arquivo e envie a tag igual (`v0.1.0`).
+versão em `src/protocol.h` e em `mcp/pyproject.toml`, atualize o endereço do `.whl` neste arquivo e envie a tag igual (`v0.2.0`).
 
 ## Código
 

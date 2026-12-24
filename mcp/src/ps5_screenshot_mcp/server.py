@@ -32,7 +32,7 @@ from .video_proc import (
 try:
     _PKG_VERSION = version("ps5-screenshot-mcp")
 except PackageNotFoundError:  # pragma: no cover
-    _PKG_VERSION = "0.1.0"
+    _PKG_VERSION = "0.2.0"
 
 recording_manager = RecordingManager()
 
