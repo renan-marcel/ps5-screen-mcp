@@ -6,15 +6,16 @@ from __future__ import annotations
 import base64
 import io
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Literal, Sequence
+from typing import Any, Literal, Sequence
 
 import av
 from PIL import Image, ImageDraw, ImageFont
 
-from .image_proc import ProcessedImage
+from .image_proc import CropRegion, ProcessedImage, apply_crop, parse_crop
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class VideoInfo:
     height: int
     frame_count: int
     fps: float
+    has_audio: bool = False
 
 
 @dataclass(frozen=True)
@@ -129,17 +131,61 @@ def _encode_pil(
     )
 
 
-def remux_h264_to_mp4(
-    h264_path: str | Path,
+def _mux_pcm_audio_track(
+    out_container: av.container.OutputContainer,
+    audio_stream: av.stream.Stream,
+    audio_pcm_path: Path,
+) -> None:
+    """Codifica PCM float32 stereo 48 kHz (Avcap2 encoder=0) para AAC dentro do MP4."""
+    pcm_bytes = audio_pcm_path.read_bytes()
+    bytes_per_sample_frame = 8  # 2 channels * float32 (4 bytes)
+    usable = (len(pcm_bytes) // bytes_per_sample_frame) * bytes_per_sample_frame
+    if usable == 0:
+        return
+
+    resampler = av.AudioResampler(format="fltp", layout="stereo", rate=48000)
+
+    chunk_samples = 1024
+    chunk_bytes = chunk_samples * bytes_per_sample_frame
+    sample_pts = 0
+
+    for offset in range(0, usable, chunk_bytes):
+        raw_chunk = pcm_bytes[offset : min(usable, offset + chunk_bytes)]
+        samples_in_chunk = len(raw_chunk) // bytes_per_sample_frame
+        if samples_in_chunk <= 0:
+            break
+        af = av.AudioFrame(format="flt", layout="stereo", samples=samples_in_chunk)
+        af.sample_rate = 48000
+        af.pts = sample_pts
+        af.time_base = Fraction(1, 48000)
+        af.planes[0].update(raw_chunk)
+        sample_pts += samples_in_chunk
+        for resampled in resampler.resample(af):
+            for pkt in audio_stream.encode(resampled):
+                out_container.mux(pkt)
+
+    for resampled in resampler.resample(None):
+        for pkt in audio_stream.encode(resampled):
+            out_container.mux(pkt)
+    for pkt in audio_stream.encode(None):
+        out_container.mux(pkt)
+
+
+def remux_video_to_mp4(
+    raw_video_path: str | Path,
     frame_timestamps_us: Sequence[int],
     output_mp4_path: str | Path,
+    *,
+    codec: str = "h264",
+    audio_pcm_path: str | Path | None = None,
 ) -> Path:
-    """Remuxa Annex-B H.264 bruto + timestamps reais (pts_us) para MP4 sem re-encodar."""
-    src = Path(h264_path)
+    """Remuxa Annex-B (H.264 ou HEVC) + timestamps reais + áudio PCM opcional para MP4."""
+    src = Path(raw_video_path)
     dst = Path(output_mp4_path)
     if not src.is_file() or src.stat().st_size == 0:
-        raise ValueError(f"Arquivo H.264 vazio ou inexistente: {src}")
+        raise ValueError(f"Arquivo de vídeo bruto vazio ou inexistente: {src}")
 
+    in_fmt = "hevc" if codec.lower() in ("hevc", "h265") else "h264"
     dst.parent.mkdir(parents=True, exist_ok=True)
     us_tb = Fraction(1, 1_000_000)
 
@@ -155,9 +201,15 @@ def remux_h264_to_mp4(
             norm_pts.append(rel)
             prev = rel
 
-    with av.open(str(src), mode="r", format="h264") as in_container:
+    audio_src: Path | None = None
+    if audio_pcm_path is not None:
+        cand = Path(audio_pcm_path)
+        if cand.is_file() and cand.stat().st_size >= 8:
+            audio_src = cand
+
+    with av.open(str(src), mode="r", format=in_fmt) as in_container:
         if not in_container.streams.video:
-            raise ValueError("Nenhuma trilha de vídeo encontrada no bitstream H.264.")
+            raise ValueError(f"Nenhuma trilha de vídeo encontrada no bitstream {in_fmt.upper()}.")
         in_stream = in_container.streams.video[0]
 
         with av.open(str(dst), mode="w", format="mp4") as out_container:
@@ -166,6 +218,14 @@ def remux_h264_to_mp4(
             else:
                 out_stream = out_container.add_stream(template=in_stream)  # type: ignore[call-arg]
             out_stream.time_base = us_tb
+
+            # Todas as trilhas devem ser adicionadas antes do primeiro out_container.mux()
+            audio_stream: av.stream.Stream | None = None
+            if audio_src is not None:
+                audio_stream = out_container.add_stream("aac", rate=48000)
+                acctx = getattr(audio_stream, "codec_context", audio_stream)
+                acctx.layout = "stereo"
+                acctx.bit_rate = 192000
 
             default_step_us = 16667
             if len(norm_pts) >= 2:
@@ -205,9 +265,21 @@ def remux_h264_to_mp4(
                 idx += 1
                 muxed += 1
 
+            if audio_stream is not None and audio_src is not None and muxed > 0:
+                _mux_pcm_audio_track(out_container, audio_stream, audio_src)
+
     if muxed == 0:
-        raise ValueError("Nenhum pacote H.264 válido pôde ser muxado para MP4.")
+        raise ValueError(f"Nenhum pacote {in_fmt.upper()} válido pôde ser muxado para MP4.")
     return dst
+
+
+def remux_h264_to_mp4(
+    h264_path: str | Path,
+    frame_timestamps_us: Sequence[int],
+    output_mp4_path: str | Path,
+) -> Path:
+    """Wrapper retrocompatível para remux H.264 -> MP4."""
+    return remux_video_to_mp4(h264_path, frame_timestamps_us, output_mp4_path, codec="h264")
 
 
 def probe_video(video_path: str | Path) -> VideoInfo:
@@ -220,6 +292,7 @@ def probe_video(video_path: str | Path) -> VideoInfo:
         if not container.streams.video:
             raise ValueError(f"Arquivo sem trilha de vídeo: {path}")
         stream = container.streams.video[0]
+        has_audio = bool(container.streams.audio)
         cctx = getattr(stream, "codec_context", stream)
         width = int(cctx.width or 0)
         height = int(cctx.height or 0)
@@ -267,6 +340,7 @@ def probe_video(video_path: str | Path) -> VideoInfo:
         height=height,
         frame_count=frame_count,
         fps=fps,
+        has_audio=has_audio,
     )
 
 
@@ -288,6 +362,7 @@ def extract_frames(
     output_format: Literal["jpeg", "png"] = "jpeg",
     quality: int = 85,
     stamp_timestamp: bool = True,
+    crop: CropRegion | Mapping[str, Any] | None = None,
 ) -> tuple[VideoInfo, list[ExtractedFrame]]:
     """Extrai até max_frames uniformemente espaçados no intervalo [start_sec, end_sec]."""
     if max_frames < 1:
@@ -299,9 +374,18 @@ def extract_frames(
     if output_format.lower() not in ("jpeg", "png"):
         raise ValueError(f"output_format inválido: {output_format!r}")
 
+    crop_region = parse_crop(crop)
     info = probe_video(video_path)
     if info.frame_count <= 0:
         raise ValueError(f"Vídeo sem frames decodificáveis: {video_path}")
+    if crop_region is not None and (
+        crop_region.x + crop_region.w > info.width
+        or crop_region.y + crop_region.h > info.height
+    ):
+        raise ValueError(
+            f"crop ({crop_region.x}, {crop_region.y}, {crop_region.w}x{crop_region.h}) "
+            f"excede os limites do vídeo ({info.width}x{info.height})."
+        )
 
     eff_start = 0.0 if start_sec is None else float(start_sec)
     eff_end = info.duration_sec if end_sec is None else float(end_sec)
@@ -388,7 +472,8 @@ def extract_frames(
     extracted: list[ExtractedFrame] = []
     for ts_sec, raw_pil in selected_pils:
         orig_w, orig_h = raw_pil.size
-        resized = _resize_proportional(raw_pil, max_width)
+        cropped, _ = apply_crop(raw_pil, crop_region)
+        resized = _resize_proportional(cropped, max_width)
         final_pil = (
             stamp_timestamp_on_image(resized, ts_sec) if stamp_timestamp else resized
         )

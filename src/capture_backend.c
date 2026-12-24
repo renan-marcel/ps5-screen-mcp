@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
+#include "avcap_config.h"
 #include "capture_backend.h"
 #include "photo_watcher.h"
 #include "protocol.h"
@@ -40,11 +41,10 @@
  */
 
 #define SELF_PROC_NAME           "ps5-shotd.elf"
-#define AVCAP_RESOURCE_2K        180
 #define AVCAP_ERR_AGAIN          ((int)0x81950002U)
 #define AVCAP_ERR_NOT_ACTIVE     ((int)0x81950008U)
-#define AVCAP_RECORD_CAPACITY    0x300
-#define AVCAP_FRAME_BUFFER_BYTES (2U * 1024U * 1024U)
+#define AVCAP_FRAME_BUFFER_BYTES (4U * 1024U * 1024U)
+#define AVCAP_AUDIO_BUFFER_BYTES (16U * 1024U)
 #define RA_MODULE_WINDOW         0x100000
 
 struct notify_request {
@@ -76,6 +76,14 @@ typedef int (*avcap_read_video_fn)(intptr_t handle,
                                    size_t cap,
                                    void *desc,
                                    uint32_t flags);
+typedef int (*avcap_open_audio_fn)(intptr_t *handle, const void *config, uint8_t flag);
+typedef int (*avcap_read_audio_fn)(intptr_t handle,
+                                   void *buf,
+                                   size_t cap,
+                                   void *desc,
+                                   uint32_t flags);
+typedef int (*avcap_reserve_mem_fn)(const void *req, void *out1, void *out2);
+typedef int (*avcap_free_mem_fn)(const void *mem1, const void *mem2);
 
 typedef struct avcap_api {
     bool     initialized;
@@ -87,29 +95,42 @@ typedef struct avcap_api {
     uint32_t mod_ra;
     intptr_t ra_base;
 
-    ra_register_fn      ra_register;
-    ra_unregister_fn    ra_unregister;
-    ra_request_fn       ra_request;
-    ra_list_fn          ra_list;
+    ra_register_fn       ra_register;
+    ra_unregister_fn     ra_unregister;
+    ra_request_fn        ra_request;
+    ra_list_fn           ra_list;
 
-    avcap_init_fn       av_init;
-    avcap_terminate_fn  av_terminate;
-    avcap_get_mode_fn   av_get_mode;
-    avcap_open_video_fn av_open_video;
-    avcap_handle_fn     av_start;
-    avcap_handle_fn     av_stop;
-    avcap_handle_fn     av_close;
-    avcap_headers_fn    av_headers;
-    avcap_read_video_fn av_read_video;
+    avcap_init_fn        av_init;
+    avcap_terminate_fn   av_terminate;
+    avcap_get_mode_fn    av_get_mode;
+    avcap_open_video_fn  av_open_video;
+    avcap_handle_fn      av_start;
+    avcap_handle_fn      av_stop;
+    avcap_handle_fn      av_close;
+    avcap_headers_fn     av_headers;
+    avcap_read_video_fn  av_read_video;
+    avcap_read_video_fn  av_read_video2;  /* optional: required for HEVC */
+    avcap_open_audio_fn  av_open_audio;   /* optional: required for audio */
+    avcap_read_audio_fn  av_read_audio;   /* optional: required for audio */
+    avcap_reserve_mem_fn av_reserve_mem;  /* optional: HEVC >= 11.00 */
+    avcap_free_mem_fn    av_free_mem;     /* optional: HEVC >= 11.00 */
 } avcap_api_t;
 
 static avcap_api_t g_api;
+static bool g_quiet_mode = false;
+static atomic_int g_slices_refused = 0;
 
 /* ResourceArbitrator async grant callback state (process-lifetime atomics) */
+static atomic_int g_ra_active_id = AVCAP_RESOURCE_2K;
 static atomic_int g_ra_granted = 0;
 static atomic_int g_ra_revoked = 0;
 static atomic_int g_ra_refused = 0;
 static atomic_int g_ra_refused_val = -1;
+
+void
+capture_backend_set_quiet(bool quiet) {
+    g_quiet_mode = quiet;
+}
 
 void
 capture_backend_notify(const char *msg) {
@@ -162,7 +183,7 @@ capture_backend_replace_previous(void) {
 
 static int
 ra_event_callback(int id, int event, const uint8_t *data) {
-    if (id != AVCAP_RESOURCE_2K) {
+    if (id != atomic_load(&g_ra_active_id)) {
         return 0;
     }
     if (event == 1 && data != NULL) {
@@ -195,11 +216,6 @@ monotonic_us(void) {
         return 0;
     }
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
-}
-
-static void
-put_u32(uint8_t *p, size_t off, uint32_t v) {
-    memcpy(p + off, &v, sizeof(v));
 }
 
 static void
@@ -292,6 +308,18 @@ resolve_all_apis(void) {
     g_api.av_read_video =
         (avcap_read_video_fn)kernel_dynlib_dlsym(-1, g_api.mod_avcap, "sceAvcap2ReadVideo");
 
+    /* Optional symbols for HEVC and optional PCM game audio */
+    g_api.av_read_video2 =
+        (avcap_read_video_fn)kernel_dynlib_dlsym(-1, g_api.mod_avcap, "sceAvcap2ReadVideo2");
+    g_api.av_open_audio =
+        (avcap_open_audio_fn)kernel_dynlib_dlsym(-1, g_api.mod_avcap, "sceAvcap2OpenAudio");
+    g_api.av_read_audio =
+        (avcap_read_audio_fn)kernel_dynlib_dlsym(-1, g_api.mod_avcap, "sceAvcap2ReadAudio");
+    g_api.av_reserve_mem =
+        (avcap_reserve_mem_fn)kernel_dynlib_resolve(-1, g_api.mod_avcap, "yN0w4tWivqs");
+    g_api.av_free_mem =
+        (avcap_free_mem_fn)kernel_dynlib_resolve(-1, g_api.mod_avcap, "96UQhNnBlxc");
+
     if (!g_api.av_init || !g_api.av_terminate || !g_api.av_get_mode ||
         !g_api.av_open_video || !g_api.av_start || !g_api.av_stop ||
         !g_api.av_close || !g_api.av_headers || !g_api.av_read_video) {
@@ -302,77 +330,8 @@ resolve_all_apis(void) {
     return 0;
 }
 
-static ptrdiff_t
-avcap_record_shift(uint32_t fw) {
-    if (fw < 0x10000000U) {
-        return -0x20;
-    }
-    if (fw < 0x11000000U) {
-        return -0x18;
-    }
-    if (fw >= 0x13400000U && fw < 0x14000000U) {
-        return 8;
-    }
-    return 0;
-}
-
-static void
-build_h264_1080p_config(uint8_t *p, uint32_t video_out_mode, uint32_t fw) {
-    static const struct {
-        size_t   at;
-        uint64_t size;
-    } k_headers[] = {
-        {0x000, 0x2e0}, {0x008, 0x28}, {0x030, 0x58}, {0x038, 0x18},
-        {0x050, 0x10},  {0x088, 0x30}, {0x0b8, 0xe0}, {0x0c0, 0x20},
-        {0x0e0, 0x20},  {0x100, 0x20}, {0x120, 0x18}, {0x1e8, 0xf8},
-        {0x1f0, 0x28},  {0x218, 0x88}, {0x2a8, 0x10},
-    };
-
-    const ptrdiff_t shift = avcap_record_shift(fw);
-    memset(p, 0, AVCAP_RECORD_CAPACITY);
-
-    for (size_t i = 0; i < sizeof(k_headers) / sizeof(k_headers[0]); ++i) {
-        size_t at = k_headers[i].at;
-        if (shift < 0 && at > 0xb8 && at < 0x198) {
-            continue;
-        }
-        size_t dst_off = (at >= 0x198) ? (size_t)((ptrdiff_t)at + shift) : at;
-        uint64_t sz = (at == 0 || at == 0xb8)
-                          ? (uint64_t)((ptrdiff_t)k_headers[i].size + shift)
-                          : k_headers[i].size;
-        put_u64(p, dst_off, sz);
-    }
-
-    const uint32_t average_bps = 15000000U;
-    const uint32_t peak_bps = 20000000U;
-
-    put_u32(p, 0x10, 0);                  /* source kind: standard video */
-    put_u32(p, 0x14, 2);                  /* purpose: Remote Play */
-    put_u32(p, 0x18, 4);                  /* resolution: 4 = 1920x1080 */
-    put_u32(p, 0x1c, 1);                  /* timing: 1 = 60 fps */
-    put_u32(p, 0x20, 0);                  /* 8-bit SDR */
-    put_u32(p, 0x24, 0);                  /* codec: 0 = H.264 */
-    put_u32(p, 0x28, AVCAP_RESOURCE_2K);  /* resource arbitrator ID 180 */
-    put_u32(p, 0x94, 60U);                /* IDR interval */
-
-    if (shift >= 0) {
-        put_u32(p, 0xc8, average_bps);
-        put_u32(p, 0xcc, peak_bps);
-        put_u32(p, 0xd0, (uint32_t)(((uint64_t)peak_bps * 1001ULL) / 60000ULL));
-    } else {
-        size_t qp_off = (shift == -0x20) ? 0x160 : 0x178;
-        put_u32(p, qp_off, 22U);
-        put_u32(p, qp_off + 4, 24U);
-    }
-
-    put_u32(p, (size_t)(0x2a0 + shift), video_out_mode);
-    put_u32(p, (size_t)(0x2a4 + shift), 2U); /* composited screen, including Home UI */
-    put_u32(p, (size_t)(0x2b0 + shift), 1U);
-    p[(size_t)(0x2b4 + shift)] = 1;
-}
-
 static bool
-annexb_has_nal_type(const uint8_t *data, size_t len, uint8_t nal_type) {
+annexb_has_h264_nal_type(const uint8_t *data, size_t len, uint8_t nal_type) {
     for (size_t i = 0; i + 4 < len; ++i) {
         if (data[i] != 0 || data[i + 1] != 0) {
             continue;
@@ -388,8 +347,71 @@ annexb_has_nal_type(const uint8_t *data, size_t len, uint8_t nal_type) {
     return false;
 }
 
+static bool
+annexb_has_hevc_nal_type(const uint8_t *data, size_t len, uint8_t nal_type) {
+    for (size_t i = 0; i + 4 < len; ++i) {
+        if (data[i] != 0 || data[i + 1] != 0) {
+            continue;
+        }
+        if (data[i + 2] == 1 && ((data[i + 3] >> 1) & 0x3FU) == nal_type) {
+            return true;
+        }
+        if (i + 5 < len && data[i + 2] == 0 && data[i + 3] == 1 &&
+            ((data[i + 4] >> 1) & 0x3FU) == nal_type) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool
+frame_is_keyframe(const uint8_t *data, size_t len, AvcapCodec codec) {
+    if (codec == AVCAP_CODEC_HEVC) {
+        return annexb_has_hevc_nal_type(data, len, 19U) ||
+               annexb_has_hevc_nal_type(data, len, 20U);
+    }
+    return annexb_has_h264_nal_type(data, len, 5U);
+}
+
+static bool
+frame_has_param_sets(const uint8_t *data, size_t len, AvcapCodec codec) {
+    if (codec == AVCAP_CODEC_HEVC) {
+        return annexb_has_hevc_nal_type(data, len, 32U) ||
+               annexb_has_hevc_nal_type(data, len, 33U);
+    }
+    return annexb_has_h264_nal_type(data, len, 7U);
+}
+
 static int
-extract_h264_headers(intptr_t handle, uint8_t *dst, size_t cap) {
+append_nal_entry(const uint8_t *nal_buf, size_t entry_off, uint8_t *dst, size_t cap, size_t *used) {
+    uint64_t n = 0;
+    memcpy(&n, nal_buf + entry_off, sizeof(n));
+    if (n == 0) {
+        return 0;
+    }
+    if (n > 0x80) {
+        return -1;
+    }
+    const uint8_t *src = nal_buf + entry_off + 8U;
+    bool has_start_code = (n >= 4 && src[0] == 0 && src[1] == 0 &&
+                           (src[2] == 1 || (src[2] == 0 && src[3] == 1)));
+    size_t extra = has_start_code ? 0U : 4U;
+    if (*used + extra + (size_t)n > cap) {
+        return -1;
+    }
+    if (!has_start_code) {
+        dst[(*used)++] = 0x00;
+        dst[(*used)++] = 0x00;
+        dst[(*used)++] = 0x00;
+        dst[(*used)++] = 0x01;
+    }
+    memcpy(dst + *used, src, (size_t)n);
+    *used += (size_t)n;
+    return 0;
+}
+
+static int
+extract_video_headers(intptr_t handle, AvcapCodec codec, uint8_t *dst, size_t cap) {
     uint8_t nal[0x1a8];
     memset(nal, 0, sizeof(nal));
     put_u64(nal, 0, sizeof(nal));
@@ -399,23 +421,22 @@ extract_h264_headers(intptr_t handle, uint8_t *dst, size_t cap) {
         return rc < 0 ? rc : -1;
     }
 
-    static const size_t k_offsets[2] = {0x10, 0x98}; /* SPS, PPS */
     size_t used = 0;
-    for (size_t i = 0; i < 2; ++i) {
-        uint64_t n = 0;
-        memcpy(&n, nal + k_offsets[i], sizeof(n));
-        if (n == 0) {
-            continue;
+    if (codec == AVCAP_CODEC_HEVC) {
+        /* Reorder from Avcap2's (SPS=0x10, PPS=0x98, VPS=0x120) to (VPS, SPS, PPS) for FFmpeg */
+        static const size_t k_hevc_order[3] = {0x120, 0x10, 0x98};
+        for (size_t i = 0; i < 3; ++i) {
+            if (append_nal_entry(nal, k_hevc_order[i], dst, cap, &used) != 0) {
+                return -1;
+            }
         }
-        if (n > 0x80 || used + 4 + (size_t)n > cap) {
-            return -1;
+    } else {
+        static const size_t k_h264_order[2] = {0x10, 0x98};
+        for (size_t i = 0; i < 2; ++i) {
+            if (append_nal_entry(nal, k_h264_order[i], dst, cap, &used) != 0) {
+                return -1;
+            }
         }
-        dst[used++] = 0x00;
-        dst[used++] = 0x00;
-        dst[used++] = 0x00;
-        dst[used++] = 0x01;
-        memcpy(dst + used, nal + k_offsets[i] + 8, (size_t)n);
-        used += (size_t)n;
     }
     return (int)used;
 }
@@ -483,14 +504,29 @@ capture_backend_probe(char *out_buf, size_t out_size) {
         mode_rc = g_api.av_get_mode(&video_mode);
     }
 
+    uint32_t fw = kernel_get_fw_version();
+    AvcapFwProfile prof = avcap_select_profile(fw);
+
+    bool hevc_ok = (g_api.av_read_video2 != NULL &&
+                    (!avcap_hevc_needs_memory_reserve(fw, AVCAP_CODEC_HEVC) ||
+                     (g_api.av_reserve_mem != NULL && g_api.av_free_mem != NULL)));
+    bool audio_ok = (g_api.av_open_audio != NULL && g_api.av_read_audio != NULL);
+
     capture_backend_format_fw(fw_buf, sizeof(fw_buf));
     snprintf(out_buf,
              out_size,
-             "%s backend=avcap2 photo_ok=%d ready=%d "
+             "%s backend=avcap2 fw_profile=%s record_size=0x%zx mode_off=0x%zx quiet=%d "
+             "hevc_ok=%d audio_ok=%d photo_ok=%d ready=%d "
              "mod_ipmi=0x%x mod_avcap=0x%x mod_ra=0x%x "
              "ra_offs=0x%lx,0x%lx,0x%lx,0x%lx "
              "ra_list(rc=0x%x)=%s mode(rc=0x%x)=0x%x",
              fw_buf,
+             prof.name,
+             prof.record_size,
+             prof.video_mode_offset,
+             g_quiet_mode ? 1 : 0,
+             hevc_ok ? 1 : 0,
+             audio_ok ? 1 : 0,
              g_api.photo_root_ok ? 1 : 0,
              g_api.ready ? 1 : 0,
              g_api.mod_ipmi,
@@ -508,16 +544,26 @@ capture_backend_probe(char *out_buf, size_t out_size) {
 }
 
 typedef struct avcap_session {
-    intptr_t handle;
-    int      video_mode;
-    bool     registered;
-    bool     requested;
-    bool     av_initialized;
-    bool     opened;
-    bool     started;
-    uint8_t *frame_buf;
-    uint8_t  headers[512];
-    int      headers_len;
+    intptr_t        handle;
+    intptr_t        audio_handle;
+    int             resource_id;
+    int             video_mode;
+    AvcapResolution resolution;
+    AvcapCodec      codec;
+    bool            registered;
+    bool            requested;
+    bool            av_initialized;
+    bool            enc_mem_reserved;
+    bool            opened;
+    bool            started;
+    bool            audio_opened;
+    bool            audio_started;
+    uint8_t         enc_mem1[0x20];
+    uint8_t         enc_mem2[0x20];
+    uint8_t        *frame_buf;
+    uint8_t        *audio_buf;
+    uint8_t         headers[512];
+    int             headers_len;
 } avcap_session_t;
 
 static void
@@ -525,27 +571,54 @@ avcap_session_close(avcap_session_t *s) {
     if (!s) {
         return;
     }
+    if (s->audio_started) {
+        (void)g_api.av_stop(s->audio_handle);
+    }
+    if (s->audio_opened) {
+        (void)g_api.av_close(s->audio_handle);
+    }
     if (s->started) {
         (void)g_api.av_stop(s->handle);
     }
     if (s->opened) {
         (void)g_api.av_close(s->handle);
     }
+    if (s->enc_mem_reserved && g_api.av_free_mem) {
+        (void)g_api.av_free_mem(s->enc_mem1, s->enc_mem2);
+    }
     if (s->av_initialized) {
         (void)g_api.av_terminate();
     }
     if (s->requested) {
-        (void)g_api.ra_request(AVCAP_RESOURCE_2K, "STOP", NULL, (int)getpid());
+        (void)g_api.ra_request(s->resource_id, "STOP", NULL, (int)getpid());
     }
     if (s->registered) {
-        (void)g_api.ra_unregister(AVCAP_RESOURCE_2K);
+        (void)g_api.ra_unregister(s->resource_id);
     }
+    free(s->audio_buf);
     free(s->frame_buf);
     memset(s, 0, sizeof(*s));
 }
 
+static int
+avcap_session_read_video(avcap_session_t *s) {
+    if (s->codec == AVCAP_CODEC_HEVC) {
+        uint8_t desc[0x88];
+        memset(desc, 0, sizeof(desc));
+        put_u64(desc, 0, sizeof(desc));
+        return g_api.av_read_video2(s->handle, s->frame_buf, AVCAP_FRAME_BUFFER_BYTES, desc, 1U);
+    }
+    uint8_t desc[0x70];
+    memset(desc, 0, sizeof(desc));
+    put_u64(desc, 0, sizeof(desc));
+    return g_api.av_read_video(s->handle, s->frame_buf, AVCAP_FRAME_BUFFER_BYTES, desc, 1U);
+}
+
 static uint32_t
 avcap_session_open(avcap_session_t *s,
+                   AvcapResolution res,
+                   AvcapCodec codec,
+                   bool with_audio,
                    uint64_t deadline_ms,
                    char *detail_buf,
                    size_t detail_size) {
@@ -553,6 +626,9 @@ avcap_session_open(avcap_session_t *s,
     int rc;
 
     memset(s, 0, sizeof(*s));
+    s->resolution = res;
+    s->codec = codec;
+    s->resource_id = avcap_resource_for_resolution(res);
 
     if (!g_api.initialized) {
         capture_backend_init();
@@ -564,9 +640,41 @@ avcap_session_open(avcap_session_t *s,
         return SHOT_ERR_CAPTURE_UNAVAILABLE;
     }
 
+    uint32_t fw = kernel_get_fw_version();
+    AvcapFwProfile prof = avcap_select_profile(fw);
+
+    if (codec == AVCAP_CODEC_HEVC) {
+        if (fw < 0x10000000U || !g_api.av_read_video2) {
+            if (detail_buf && detail_size > 0) {
+                snprintf(detail_buf, detail_size, "HEVC unavailable on %s (ReadVideo2 missing)", prof.name);
+            }
+            return SHOT_ERR_CAPTURE_UNAVAILABLE;
+        }
+        if (avcap_hevc_needs_memory_reserve(fw, codec) &&
+            (!g_api.av_reserve_mem || !g_api.av_free_mem)) {
+            if (detail_buf && detail_size > 0) {
+                snprintf(detail_buf, detail_size, "HEVC encoder memory NIDs unresolved");
+            }
+            return SHOT_ERR_CAPTURE_UNAVAILABLE;
+        }
+    }
+
+    if (with_audio && (!g_api.av_open_audio || !g_api.av_read_audio)) {
+        if (detail_buf && detail_size > 0) {
+            snprintf(detail_buf, detail_size, "sceAvcap2OpenAudio/ReadAudio unresolved");
+        }
+        return SHOT_ERR_CAPTURE_UNAVAILABLE;
+    }
+
     s->frame_buf = (uint8_t *)malloc(AVCAP_FRAME_BUFFER_BYTES);
     if (!s->frame_buf) {
         return SHOT_ERR_INTERNAL;
+    }
+    if (with_audio) {
+        s->audio_buf = (uint8_t *)malloc(AVCAP_AUDIO_BUFFER_BYTES);
+        if (!s->audio_buf) {
+            goto fail;
+        }
     }
 
     for (int attempt = 0; attempt < 40; ++attempt) {
@@ -581,7 +689,7 @@ avcap_session_open(avcap_session_t *s,
         }
         bool busy = false;
         for (size_t i = 0; i < 32; ++i) {
-            if (active[i] == AVCAP_RESOURCE_2K) {
+            if (active[i] == s->resource_id) {
                 busy = true;
                 break;
             }
@@ -592,34 +700,35 @@ avcap_session_open(avcap_session_t *s,
         if (attempt == 39 || monotonic_ms() >= deadline_ms) {
             status = SHOT_ERR_TIMEOUT;
             if (detail_buf && detail_size > 0) {
-                snprintf(detail_buf, detail_size, "resource %d busy", AVCAP_RESOURCE_2K);
+                snprintf(detail_buf, detail_size, "resource %d busy", s->resource_id);
             }
             goto fail;
         }
         usleep(20000);
     }
 
+    atomic_store(&g_ra_active_id, s->resource_id);
     atomic_store(&g_ra_granted, 0);
     atomic_store(&g_ra_revoked, 0);
     atomic_store(&g_ra_refused, 0);
     atomic_store(&g_ra_refused_val, -1);
 
-    rc = g_api.ra_register(AVCAP_RESOURCE_2K, ra_event_callback, NULL);
+    rc = g_api.ra_register(s->resource_id, ra_event_callback, NULL);
     if (rc != 0) {
         status = (uint32_t)rc;
         if (detail_buf && detail_size > 0) {
-            snprintf(detail_buf, detail_size, "ra_register rc=0x%08x", status);
+            snprintf(detail_buf, detail_size, "ra_register(%d) rc=0x%08x", s->resource_id, status);
         }
         goto fail;
     }
     s->registered = true;
 
     s->requested = true;
-    rc = g_api.ra_request(AVCAP_RESOURCE_2K, "RUNNING", NULL, (int)getpid());
+    rc = g_api.ra_request(s->resource_id, "RUNNING", NULL, (int)getpid());
     if (rc < 0) {
         status = (uint32_t)rc;
         if (detail_buf && detail_size > 0) {
-            snprintf(detail_buf, detail_size, "ra_request RUNNING rc=0x%08x", status);
+            snprintf(detail_buf, detail_size, "ra_request(%d) RUNNING rc=0x%08x", s->resource_id, status);
         }
         goto fail;
     }
@@ -630,7 +739,7 @@ avcap_session_open(avcap_session_t *s,
         if (monotonic_ms() >= deadline_ms) {
             status = SHOT_ERR_TIMEOUT;
             if (detail_buf && detail_size > 0) {
-                snprintf(detail_buf, detail_size, "ra grant timeout");
+                snprintf(detail_buf, detail_size, "ra grant timeout (res=%d)", s->resource_id);
             }
             goto fail;
         }
@@ -642,7 +751,8 @@ avcap_session_open(avcap_session_t *s,
         if (detail_buf && detail_size > 0) {
             snprintf(detail_buf,
                      detail_size,
-                     "ra grant denied (revoked=%d refused=%d val=%d)",
+                     "ra grant denied (res=%d revoked=%d refused=%d val=%d)",
+                     s->resource_id,
                      atomic_load(&g_ra_revoked),
                      atomic_load(&g_ra_refused),
                      atomic_load(&g_ra_refused_val));
@@ -683,14 +793,49 @@ avcap_session_open(avcap_session_t *s,
         goto fail;
     }
 
-    uint32_t fw = kernel_get_fw_version();
+    bool use_slices = (prof.uses_qp && codec == AVCAP_CODEC_H264 && !atomic_load(&g_slices_refused));
     uint8_t config[AVCAP_RECORD_CAPACITY];
-    build_h264_1080p_config(config, (uint32_t)video_mode, fw);
+    (void)avcap_build_video_config(
+        fw, (uint32_t)video_mode, (uint32_t)s->resource_id, res, codec, use_slices, config, sizeof(config));
+
+    if (avcap_hevc_needs_memory_reserve(fw, codec)) {
+        uint8_t mem_req[0x90];
+        memset(mem_req, 0, sizeof(mem_req));
+        put_u64(mem_req, 0, sizeof(mem_req));
+        memcpy(mem_req + 0x08, config + 0x08, 0x28);
+        memcpy(mem_req + 0x30, config + 0x30, 0x58);
+        rc = g_api.av_reserve_mem(mem_req, s->enc_mem1, s->enc_mem2);
+        if (rc != 0) {
+            status = (uint32_t)rc;
+            if (detail_buf && detail_size > 0) {
+                snprintf(detail_buf, detail_size, "HEVC reserve_mem rc=0x%08x", status);
+            }
+            goto fail;
+        }
+        s->enc_mem_reserved = true;
+        avcap_patch_hevc_memory(fw, config, s->enc_mem1, s->enc_mem2);
+    }
 
     rc = -1;
     for (int attempt = 0; attempt < 25; ++attempt) {
         rc = g_api.av_open_video(&s->handle, config, 0);
-        if (rc == 0 || rc != AVCAP_ERR_NOT_ACTIVE || atomic_load(&g_ra_revoked)) {
+        if (rc == 0) {
+            break;
+        }
+        if (rc != AVCAP_ERR_NOT_ACTIVE && use_slices) {
+            use_slices = false;
+            atomic_store(&g_slices_refused, 1);
+            (void)avcap_build_video_config(fw,
+                                           (uint32_t)video_mode,
+                                           (uint32_t)s->resource_id,
+                                           res,
+                                           codec,
+                                           false,
+                                           config,
+                                           sizeof(config));
+            continue;
+        }
+        if (rc != AVCAP_ERR_NOT_ACTIVE || atomic_load(&g_ra_revoked)) {
             break;
         }
         if (monotonic_ms() >= deadline_ms) {
@@ -700,7 +845,17 @@ avcap_session_open(avcap_session_t *s,
         int cur_mode = 0;
         if (g_api.av_get_mode(&cur_mode) == 0 && cur_mode != 0 && cur_mode != video_mode) {
             video_mode = cur_mode;
-            build_h264_1080p_config(config, (uint32_t)video_mode, fw);
+            (void)avcap_build_video_config(fw,
+                                           (uint32_t)video_mode,
+                                           (uint32_t)s->resource_id,
+                                           res,
+                                           codec,
+                                           use_slices,
+                                           config,
+                                           sizeof(config));
+            if (s->enc_mem_reserved) {
+                avcap_patch_hevc_memory(fw, config, s->enc_mem1, s->enc_mem2);
+            }
         }
     }
     if (rc != 0 || s->handle == 0) {
@@ -708,8 +863,11 @@ avcap_session_open(avcap_session_t *s,
         if (detail_buf && detail_size > 0) {
             snprintf(detail_buf,
                      detail_size,
-                     "OpenVideo rc=0x%08x mode=0x%x",
+                     "OpenVideo rc=0x%08x profile=%s res=%s codec=%s mode=0x%x",
                      status,
+                     prof.name,
+                     shot_resolution_name(res),
+                     shot_codec_name(codec),
                      (unsigned int)video_mode);
         }
         goto fail;
@@ -727,13 +885,37 @@ avcap_session_open(avcap_session_t *s,
     }
     s->started = true;
 
-    s->headers_len = extract_h264_headers(s->handle, s->headers, sizeof(s->headers));
+    s->headers_len = extract_video_headers(s->handle, codec, s->headers, sizeof(s->headers));
     if (s->headers_len <= 0) {
         status = (s->headers_len < 0) ? (uint32_t)s->headers_len : SHOT_ERR_INTERNAL;
         if (detail_buf && detail_size > 0) {
             snprintf(detail_buf, detail_size, "GetNonVclNalUnitStream rc=0x%08x", status);
         }
         goto fail;
+    }
+
+    if (with_audio) {
+        uint8_t audio_cfg[AVCAP_AUDIO_CONFIG_SIZE];
+        avcap_build_audio_config((uint32_t)s->resource_id, audio_cfg);
+        rc = g_api.av_open_audio(&s->audio_handle, audio_cfg, 0);
+        if (rc != 0 || s->audio_handle == 0) {
+            status = (rc != 0) ? (uint32_t)rc : SHOT_ERR_INTERNAL;
+            if (detail_buf && detail_size > 0) {
+                snprintf(detail_buf, detail_size, "OpenAudio rc=0x%08x", status);
+            }
+            goto fail;
+        }
+        s->audio_opened = true;
+
+        rc = g_api.av_start(s->audio_handle);
+        if (rc != 0) {
+            status = (uint32_t)rc;
+            if (detail_buf && detail_size > 0) {
+                snprintf(detail_buf, detail_size, "Audio Start rc=0x%08x", status);
+            }
+            goto fail;
+        }
+        s->audio_started = true;
     }
 
     return SHOT_STATUS_OK;
@@ -744,11 +926,13 @@ fail:
 }
 
 uint32_t
-capture_backend_capture_h264(uint32_t timeout_ms,
-                             uint8_t **out_buf,
-                             size_t *out_len,
-                             char *detail_buf,
-                             size_t detail_size) {
+capture_backend_capture_video(uint32_t timeout_ms,
+                              AvcapResolution res,
+                              AvcapCodec codec,
+                              uint8_t **out_buf,
+                              size_t *out_len,
+                              char *detail_buf,
+                              size_t detail_size) {
     avcap_session_t sess;
     uint32_t status = SHOT_ERR_INTERNAL;
     uint8_t *result_buf = NULL;
@@ -763,12 +947,11 @@ capture_backend_capture_h264(uint32_t timeout_ms,
     }
     deadline = monotonic_ms() + (uint64_t)timeout_ms;
 
-    status = avcap_session_open(&sess, deadline, detail_buf, detail_size);
+    status = avcap_session_open(&sess, res, codec, false, deadline, detail_buf, detail_size);
     if (status != SHOT_STATUS_OK) {
         return status;
     }
 
-    uint8_t desc[0x70];
     int frame_len = 0;
     while (monotonic_ms() < deadline) {
         if (atomic_load(&g_ra_revoked)) {
@@ -778,10 +961,8 @@ capture_backend_capture_h264(uint32_t timeout_ms,
             }
             goto cleanup;
         }
-        memset(desc, 0, sizeof(desc));
-        put_u64(desc, 0, sizeof(desc));
 
-        rc = g_api.av_read_video(sess.handle, sess.frame_buf, AVCAP_FRAME_BUFFER_BYTES, desc, 1U);
+        rc = avcap_session_read_video(&sess);
         if (rc == AVCAP_ERR_AGAIN || rc == 0) {
             usleep(2000);
             continue;
@@ -793,7 +974,7 @@ capture_backend_capture_h264(uint32_t timeout_ms,
             }
             goto cleanup;
         }
-        if (annexb_has_nal_type(sess.frame_buf, (size_t)rc, 5U)) {
+        if (frame_is_keyframe(sess.frame_buf, (size_t)rc, codec)) {
             frame_len = rc;
             break;
         }
@@ -802,13 +983,13 @@ capture_backend_capture_h264(uint32_t timeout_ms,
     if (frame_len <= 0) {
         status = SHOT_ERR_TIMEOUT;
         if (detail_buf && detail_size > 0) {
-            snprintf(detail_buf, detail_size, "timed out waiting for H.264 IDR keyframe");
+            snprintf(detail_buf, detail_size, "timed out waiting for %s IDR keyframe", shot_codec_name(codec));
         }
         goto cleanup;
     }
 
-    bool has_sps = annexb_has_nal_type(sess.frame_buf, (size_t)frame_len, 7U);
-    size_t total_len = (size_t)frame_len + (has_sps ? 0U : (size_t)sess.headers_len);
+    bool has_ps = frame_has_param_sets(sess.frame_buf, (size_t)frame_len, codec);
+    size_t total_len = (size_t)frame_len + (has_ps ? 0U : (size_t)sess.headers_len);
     result_buf = (uint8_t *)malloc(total_len);
     if (!result_buf) {
         status = SHOT_ERR_INTERNAL;
@@ -816,7 +997,7 @@ capture_backend_capture_h264(uint32_t timeout_ms,
     }
 
     size_t off = 0;
-    if (!has_sps) {
+    if (!has_ps) {
         memcpy(result_buf, sess.headers, (size_t)sess.headers_len);
         off = (size_t)sess.headers_len;
     }
@@ -828,7 +1009,9 @@ capture_backend_capture_h264(uint32_t timeout_ms,
     if (detail_buf && detail_size > 0) {
         snprintf(detail_buf,
                  detail_size,
-                 "OK h264=%zu bytes mode=0x%x",
+                 "OK %s %s=%zu bytes mode=0x%x",
+                 shot_resolution_name(res),
+                 shot_codec_name(codec),
                  total_len,
                  (unsigned int)sess.video_mode);
     }
@@ -841,6 +1024,16 @@ cleanup:
         *out_len = 0;
     }
     return status;
+}
+
+uint32_t
+capture_backend_capture_h264(uint32_t timeout_ms,
+                             uint8_t **out_buf,
+                             size_t *out_len,
+                             char *detail_buf,
+                             size_t detail_size) {
+    return capture_backend_capture_video(
+        timeout_ms, AVCAP_RES_1080P, AVCAP_CODEC_H264, out_buf, out_len, detail_buf, detail_size);
 }
 
 static void
@@ -911,14 +1104,17 @@ check_stream_client_control(int client_fd,
     }
 }
 
-uint32_t
-capture_backend_stream_h264(int client_fd,
-                            uint32_t max_sec,
-                            const volatile sig_atomic_t *running_flag,
-                            bool *header_sent,
-                            char *detail_buf,
-                            size_t detail_size) {
-    static const char k_stream_name[] = "avcap2_stream.h264";
+static uint32_t
+capture_backend_stream_video_ms(int client_fd,
+                                uint64_t max_ms,
+                                AvcapResolution res,
+                                AvcapCodec codec,
+                                bool with_audio,
+                                const char *stream_name,
+                                const volatile sig_atomic_t *running_flag,
+                                bool *header_sent,
+                                char *detail_buf,
+                                size_t detail_size) {
     avcap_session_t sess;
     uint32_t status = SHOT_ERR_INTERNAL;
     bool send_eos = false;
@@ -926,20 +1122,22 @@ capture_backend_stream_h264(int client_fd,
     bool client_closed = false;
     bool got_first_idr = false;
     size_t frames_sent = 0;
+    size_t audio_pkts_sent = 0;
     const char *reason = "done";
+    size_t name_len = stream_name ? strlen(stream_name) : 0;
 
     if (header_sent) {
         *header_sent = false;
     }
-    if (max_sec < 1U || max_sec > PS5_STREAM_MAX_SEC) {
+    if (max_ms == 0ULL || max_ms > (uint64_t)PS5_STREAM_MAX_SEC * 1000ULL) {
         if (detail_buf && detail_size > 0) {
-            snprintf(detail_buf, detail_size, "invalid max_sec=%u", max_sec);
+            snprintf(detail_buf, detail_size, "invalid max_ms=%llu", (unsigned long long)max_ms);
         }
         return SHOT_ERR_INVALID_ARG;
     }
 
     uint64_t open_deadline = monotonic_ms() + 5000ULL;
-    status = avcap_session_open(&sess, open_deadline, detail_buf, detail_size);
+    status = avcap_session_open(&sess, res, codec, with_audio, open_deadline, detail_buf, detail_size);
     if (status != SHOT_STATUS_OK) {
         return status;
     }
@@ -948,15 +1146,15 @@ capture_backend_stream_h264(int client_fd,
     ShotHeader hdr;
     hdr.magic = SHOT_HEADER_MAGIC;
     hdr.status = SHOT_STATUS_OK;
-    hdr.format = (uint32_t)SHOT_FMT_H264;
-    hdr.filename_len = (uint32_t)(sizeof(k_stream_name) - 1U);
+    hdr.format = (uint32_t)((codec == AVCAP_CODEC_HEVC) ? SHOT_FMT_HEVC : SHOT_FMT_H264);
+    hdr.filename_len = (uint32_t)name_len;
     hdr.data_len = 0ULL;
 
     if (header_sent) {
         *header_sent = true;
     }
     if (photo_watcher_send_all(client_fd, &hdr, sizeof(hdr)) != 0 ||
-        photo_watcher_send_all(client_fd, k_stream_name, sizeof(k_stream_name) - 1U) != 0) {
+        (name_len > 0 && photo_watcher_send_all(client_fd, stream_name, name_len) != 0)) {
         status = SHOT_ERR_IO;
         reason = "header_send_failed";
         goto cleanup;
@@ -964,10 +1162,9 @@ capture_backend_stream_h264(int client_fd,
 
     uint64_t watchdog_start_us = monotonic_us();
     uint64_t pts_base_us = watchdog_start_us;
-    uint64_t max_us = (uint64_t)max_sec * 1000000ULL;
+    uint64_t max_us = max_ms * 1000ULL;
     char cmd_buf[32];
     size_t cmd_len = 0;
-    uint8_t desc[0x70];
 
     for (;;) {
         if (running_flag && !*running_flag) {
@@ -1003,10 +1200,44 @@ capture_backend_stream_h264(int client_fd,
             break;
         }
 
-        memset(desc, 0, sizeof(desc));
-        put_u64(desc, 0, sizeof(desc));
+        /* Drain optional PCM float32 stereo 48kHz audio packets (synchronized after first IDR) */
+        if (sess.audio_started) {
+            bool audio_io_failed = false;
+            for (int ap = 0; ap < 8; ++ap) {
+                uint8_t ahdr[0x10];
+                memset(ahdr, 0, sizeof(ahdr));
+                put_u64(ahdr, 0, sizeof(ahdr));
+                int arc = g_api.av_read_audio(
+                    sess.audio_handle, sess.audio_buf, AVCAP_AUDIO_BUFFER_BYTES, ahdr, 1U);
+                if (arc == AVCAP_ERR_AGAIN || arc == 0) {
+                    break;
+                }
+                if (arc < 0 || (size_t)arc > AVCAP_AUDIO_BUFFER_BYTES) {
+                    break;
+                }
+                if (!got_first_idr) {
+                    continue;
+                }
+                uint64_t a_now = monotonic_us();
+                StreamFrameHeader afh;
+                afh.pts_us = (a_now >= pts_base_us) ? (a_now - pts_base_us) : 0ULL;
+                afh.flags = STREAM_FLAG_AUDIO;
+                afh.data_len = (uint32_t)arc;
+                if (photo_watcher_send_all(client_fd, &afh, sizeof(afh)) != 0 ||
+                    photo_watcher_send_all(client_fd, sess.audio_buf, (size_t)arc) != 0) {
+                    audio_io_failed = true;
+                    break;
+                }
+                audio_pkts_sent++;
+            }
+            if (audio_io_failed) {
+                status = SHOT_ERR_IO;
+                reason = "audio_send_failed";
+                break;
+            }
+        }
 
-        int rc = g_api.av_read_video(sess.handle, sess.frame_buf, AVCAP_FRAME_BUFFER_BYTES, desc, 1U);
+        int rc = avcap_session_read_video(&sess);
         if (rc == AVCAP_ERR_AGAIN || rc == 0) {
             usleep(2000);
             continue;
@@ -1017,7 +1248,7 @@ capture_backend_stream_h264(int client_fd,
             break;
         }
 
-        bool is_idr = annexb_has_nal_type(sess.frame_buf, (size_t)rc, 5U);
+        bool is_idr = frame_is_keyframe(sess.frame_buf, (size_t)rc, codec);
         if (!got_first_idr) {
             if (!is_idr) {
                 continue;
@@ -1028,7 +1259,7 @@ capture_backend_stream_h264(int client_fd,
 
         now_us = monotonic_us();
         uint64_t pts_us = (now_us >= pts_base_us) ? (now_us - pts_base_us) : 0ULL;
-        bool need_headers = is_idr && !annexb_has_nal_type(sess.frame_buf, (size_t)rc, 7U);
+        bool need_headers = is_idr && !frame_has_param_sets(sess.frame_buf, (size_t)rc, codec);
         uint32_t total_len = (uint32_t)rc + (need_headers ? (uint32_t)sess.headers_len : 0U);
 
         StreamFrameHeader fh;
@@ -1044,7 +1275,7 @@ capture_backend_stream_h264(int client_fd,
         if (need_headers &&
             photo_watcher_send_all(client_fd, sess.headers, (size_t)sess.headers_len) != 0) {
             status = SHOT_ERR_IO;
-            reason = "sps_pps_send_failed";
+            reason = "param_sets_send_failed";
             break;
         }
         if (photo_watcher_send_all(client_fd, sess.frame_buf, (size_t)rc) != 0) {
@@ -1069,11 +1300,79 @@ cleanup:
     if (detail_buf && detail_size > 0) {
         snprintf(detail_buf,
                  detail_size,
-                 "stream %s frames=%zu max_sec=%u rc=0x%08x",
+                 "%s %s %s/%s frames=%zu audio=%zu max_ms=%llu rc=0x%08x",
+                 stream_name ? stream_name : "stream",
                  reason,
+                 shot_resolution_name(res),
+                 shot_codec_name(codec),
                  frames_sent,
-                 max_sec,
+                 audio_pkts_sent,
+                 (unsigned long long)max_ms,
                  status);
     }
     return status;
+}
+
+uint32_t
+capture_backend_stream_video(int client_fd,
+                             uint32_t max_sec,
+                             AvcapResolution res,
+                             AvcapCodec codec,
+                             bool with_audio,
+                             const volatile sig_atomic_t *running_flag,
+                             bool *header_sent,
+                             char *detail_buf,
+                             size_t detail_size) {
+    if (max_sec < 1U || max_sec > PS5_STREAM_MAX_SEC) {
+        if (header_sent) {
+            *header_sent = false;
+        }
+        if (detail_buf && detail_size > 0) {
+            snprintf(detail_buf, detail_size, "invalid max_sec=%u", max_sec);
+        }
+        return SHOT_ERR_INVALID_ARG;
+    }
+    const char *name = (codec == AVCAP_CODEC_HEVC) ? "avcap2_stream.hevc" : "avcap2_stream.h264";
+    return capture_backend_stream_video_ms(client_fd,
+                                           (uint64_t)max_sec * 1000ULL,
+                                           res,
+                                           codec,
+                                           with_audio,
+                                           name,
+                                           running_flag,
+                                           header_sent,
+                                           detail_buf,
+                                           detail_size);
+}
+
+uint32_t
+capture_backend_burst_video(int client_fd,
+                            uint32_t duration_ms,
+                            AvcapResolution res,
+                            AvcapCodec codec,
+                            bool with_audio,
+                            const volatile sig_atomic_t *running_flag,
+                            bool *header_sent,
+                            char *detail_buf,
+                            size_t detail_size) {
+    if (duration_ms < PS5_BURST_MIN_MS || duration_ms > PS5_BURST_MAX_MS) {
+        if (header_sent) {
+            *header_sent = false;
+        }
+        if (detail_buf && detail_size > 0) {
+            snprintf(detail_buf, detail_size, "invalid duration_ms=%u", duration_ms);
+        }
+        return SHOT_ERR_INVALID_ARG;
+    }
+    const char *name = (codec == AVCAP_CODEC_HEVC) ? "avcap2_burst.hevc" : "avcap2_burst.h264";
+    return capture_backend_stream_video_ms(client_fd,
+                                           (uint64_t)duration_ms,
+                                           res,
+                                           codec,
+                                           with_audio,
+                                           name,
+                                           running_flag,
+                                           header_sent,
+                                           detail_buf,
+                                           detail_size);
 }

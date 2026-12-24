@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import struct
 import tempfile
@@ -11,6 +12,7 @@ import time
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
+from typing import Literal
 
 SHOT_MAGIC = 0x50533553  # Little-endian "PS5S"
 SHOT_HEADER_STRUCT = struct.Struct("<IIIIQ")
@@ -19,8 +21,19 @@ SHOT_HEADER_SIZE = SHOT_HEADER_STRUCT.size  # 24 bytes
 STREAM_FRAME_HEADER_STRUCT = struct.Struct("<QII")
 STREAM_FRAME_HEADER_SIZE = STREAM_FRAME_HEADER_STRUCT.size  # 16 bytes
 STREAM_FLAG_IDR = 0x00000001
+STREAM_FLAG_AUDIO = 0x00000002
 PS5_STREAM_DEFAULT_SEC = 30
 PS5_STREAM_MAX_SEC = 120
+PS5_BURST_DEFAULT_MS = 1500
+PS5_BURST_MIN_MS = 200
+PS5_BURST_MAX_MS = 5000
+PS5_BURST_DEFAULT_FRAMES = 6
+PS5_BURST_MAX_FRAMES = 30
+
+VALID_RESOLUTIONS = ("720p", "1080p", "1440p", "4k")
+VALID_CODECS = ("h264", "hevc")
+ResolutionLiteral = Literal["720p", "1080p", "1440p", "4k"]
+CodecLiteral = Literal["h264", "hevc"]
 
 MAX_FILENAME_LEN = 4096
 MAX_IMAGE_BYTES = 128 * 1024 * 1024  # 128 MiB safety ceiling
@@ -38,6 +51,7 @@ class ShotFormat(IntEnum):
     JPG = 2
     JXR = 3
     H264 = 4
+    HEVC = 5
 
     @property
     def label(self) -> str:
@@ -47,6 +61,7 @@ class ShotFormat(IntEnum):
             ShotFormat.JPG: "jpeg",
             ShotFormat.JXR: "jxr",
             ShotFormat.H264: "h264",
+            ShotFormat.HEVC: "hevc",
         }.get(self, "unknown")
 
 
@@ -131,7 +146,7 @@ class PS5NotFoundError(PS5CaptureError):
 
 @dataclass(frozen=True)
 class PS5Config:
-    """Configuração carregada das variáveis de ambiente."""
+    """Configuração de um console PS5 (modo padrão via env ou modo multi-console opcional)."""
 
     host: str
     pin: str = ""
@@ -139,6 +154,16 @@ class PS5Config:
     elfldr_port: int = DEFAULT_ELFLDR_PORT
     payload_path: Path | None = None
     clips_dir: Path = Path(tempfile.gettempdir()) / "ps5-screen-mcp-clips"
+    target_name: str | None = None
+
+    @staticmethod
+    def _default_clips_dir() -> Path:
+        raw_clips = os.environ.get("PS5_CLIPS_DIR", "").strip()
+        return (
+            Path(raw_clips).expanduser()
+            if raw_clips
+            else Path(tempfile.gettempdir()) / "ps5-screen-mcp-clips"
+        )
 
     @classmethod
     def from_env(cls) -> "PS5Config":
@@ -152,11 +177,126 @@ class PS5Config:
         elfldr_port = int(os.environ.get("PS5_ELFLDR_PORT", str(DEFAULT_ELFLDR_PORT)))
         raw_payload = os.environ.get("PS5_PAYLOAD_PATH", "").strip()
         payload_path = Path(raw_payload) if raw_payload else None
-        raw_clips = os.environ.get("PS5_CLIPS_DIR", "").strip()
+        return cls(
+            host=host,
+            pin=pin,
+            shot_port=shot_port,
+            elfldr_port=elfldr_port,
+            payload_path=payload_path,
+            clips_dir=cls._default_clips_dir(),
+            target_name=None,
+        )
+
+    @classmethod
+    def is_multi_console_enabled(cls) -> bool:
+        return bool(
+            os.environ.get("PS5_TARGETS", "").strip()
+            or os.environ.get("PS5_TARGETS_FILE", "").strip()
+        )
+
+    @classmethod
+    def _load_targets_raw(cls) -> tuple[dict[str, dict[str, object]], str | None]:
+        raw_json = os.environ.get("PS5_TARGETS", "").strip()
+        raw_file = os.environ.get("PS5_TARGETS_FILE", "").strip()
+        if raw_json:
+            try:
+                parsed = json.loads(raw_json)
+            except json.JSONDecodeError as exc:
+                raise PS5Error(f"PS5_TARGETS contém JSON inválido: {exc}") from exc
+        elif raw_file:
+            p = Path(raw_file).expanduser()
+            if not p.is_file():
+                raise PS5Error(f"PS5_TARGETS_FILE não encontrado: {p}")
+            try:
+                parsed = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise PS5Error(f"Falha ao ler PS5_TARGETS_FILE ({p}): {exc}") from exc
+        else:
+            return {}, None
+
+        if not isinstance(parsed, dict):
+            raise PS5Error("Configuração de múltiplos consoles deve ser um objeto JSON.")
+
+        default_target = os.environ.get("PS5_DEFAULT_TARGET", "").strip() or None
+        if "targets" in parsed and isinstance(parsed["targets"], dict):
+            if default_target is None and isinstance(parsed.get("default"), str):
+                default_target = parsed["default"].strip() or None
+            entries = parsed["targets"]
+        else:
+            entries = parsed
+
+        targets: dict[str, dict[str, object]] = {}
+        for name, cfg in entries.items():
+            if not isinstance(name, str) or not name.strip() or not isinstance(cfg, dict):
+                raise PS5Error(f"Entrada inválida em PS5_TARGETS para {name!r}.")
+            targets[name.strip()] = cfg
+        if not targets:
+            raise PS5Error("PS5_TARGETS / PS5_TARGETS_FILE não define nenhum console.")
+        return targets, default_target
+
+    @classmethod
+    def list_targets(cls) -> list[str]:
+        """Lista os nomes dos consoles configurados quando multi-console está ativo; [] caso contrário."""
+        if not cls.is_multi_console_enabled():
+            return []
+        targets, _ = cls._load_targets_raw()
+        return sorted(targets.keys())
+
+    @classmethod
+    def resolve(cls, target: str | None = None) -> "PS5Config":
+        """Resolve configuração do console.
+
+        Quando PS5_TARGETS / PS5_TARGETS_FILE não está definido, mantém 100% do comportamento
+        clássico via PS5_HOST + PS5_SHOT_PIN (e recusa 'target' explícito com erro claro).
+        """
+        norm_target = target.strip() if isinstance(target, str) and target.strip() else None
+
+        if not cls.is_multi_console_enabled():
+            if norm_target is not None:
+                raise PS5Error(
+                    f"Modo multi-console não está ativado (recebido target={norm_target!r}). "
+                    "Defina PS5_TARGETS ou PS5_TARGETS_FILE para habilitar múltiplos consoles, "
+                    "ou omita 'target' para usar PS5_HOST."
+                )
+            return cls.from_env()
+
+        targets, default_target = cls._load_targets_raw()
+        selected = norm_target or default_target
+        if selected is None:
+            if len(targets) == 1:
+                selected = next(iter(targets.keys()))
+            else:
+                avail = ", ".join(sorted(targets.keys()))
+                raise PS5Error(
+                    f"Vários consoles configurados ({avail}) e nenhum padrão definido. "
+                    "Informe o parâmetro 'target' ou defina PS5_DEFAULT_TARGET."
+                )
+
+        if selected not in targets:
+            avail = ", ".join(sorted(targets.keys()))
+            raise PS5Error(
+                f"Console target {selected!r} não encontrado. Disponíveis: {avail}."
+            )
+
+        entry = targets[selected]
+        host = str(entry.get("host", "")).strip()
+        if not host:
+            raise PS5Error(f"Console target {selected!r} não possui campo 'host'.")
+
+        pin = str(entry.get("pin", "")).strip()
+        base_shot_port = int(os.environ.get("PS5_SHOT_PORT", str(DEFAULT_SHOT_PORT)))
+        base_elfldr_port = int(os.environ.get("PS5_ELFLDR_PORT", str(DEFAULT_ELFLDR_PORT)))
+        shot_port = int(entry.get("shot_port", base_shot_port))
+        elfldr_port = int(entry.get("elfldr_port", base_elfldr_port))
+
+        raw_payload = str(
+            entry.get("payload_path", os.environ.get("PS5_PAYLOAD_PATH", ""))
+        ).strip()
+        payload_path = Path(raw_payload).expanduser() if raw_payload else None
+
+        raw_clips = str(entry.get("clips_dir", "")).strip()
         clips_dir = (
-            Path(raw_clips).expanduser()
-            if raw_clips
-            else Path(tempfile.gettempdir()) / "ps5-screen-mcp-clips"
+            Path(raw_clips).expanduser() if raw_clips else cls._default_clips_dir()
         )
         return cls(
             host=host,
@@ -165,6 +305,7 @@ class PS5Config:
             elfldr_port=elfldr_port,
             payload_path=payload_path,
             clips_dir=clips_dir,
+            target_name=selected,
         )
 
 
@@ -203,7 +344,7 @@ class DeployResult:
 
 @dataclass(frozen=True)
 class StreamFrame:
-    """Frame H.264 Annex-B recebido em modo STREAM."""
+    """Frame de vídeo (H.264/HEVC) ou pacote de áudio PCM recebido em STREAM/BURST."""
 
     pts_us: int
     flags: int
@@ -212,6 +353,10 @@ class StreamFrame:
     @property
     def is_idr(self) -> bool:
         return bool(self.flags & STREAM_FLAG_IDR)
+
+    @property
+    def is_audio(self) -> bool:
+        return bool(self.flags & STREAM_FLAG_AUDIO)
 
 
 class PS5StreamReader:
@@ -555,38 +700,56 @@ class PS5ShotClient:
         details = line[2:].strip()
         return ProbeResult(details=details, raw=line, latency_ms=latency_ms)
 
-    async def capture(self, cleanup: bool = True, timeout_ms: int = 5000) -> ShotResponse:
-        """Autentica com PIN e captura 1 keyframe H.264 1080p da tela do PS5."""
+    @staticmethod
+    def _validate_res_codec(resolution: str, codec: str) -> tuple[str, str]:
+        norm_res = resolution.strip().lower()
+        norm_codec = codec.strip().lower()
+        if norm_res not in VALID_RESOLUTIONS:
+            raise ValueError(
+                f"resolution inválida {resolution!r}; esperado um de {VALID_RESOLUTIONS}"
+            )
+        if norm_codec not in VALID_CODECS:
+            raise ValueError(
+                f"codec inválido {codec!r}; esperado um de {VALID_CODECS}"
+            )
+        return norm_res, norm_codec
+
+    async def capture(
+        self,
+        cleanup: bool = True,
+        timeout_ms: int = 5000,
+        *,
+        resolution: ResolutionLiteral = "1080p",
+        codec: CodecLiteral = "h264",
+    ) -> ShotResponse:
+        """Autentica com PIN e captura 1 keyframe (720p/1080p/1440p/4K, H.264 ou HEVC)."""
         if timeout_ms <= 0:
             raise ValueError("timeout_ms must be > 0")
+        norm_res, norm_codec = self._validate_res_codec(resolution, codec)
         cleanup_flag = 1 if cleanup else 0
         socket_timeout = (timeout_ms / 1000.0) + 10.0
+        cmd = f"CAPTURE {cleanup_flag} {int(timeout_ms)}"
+        if norm_res != "1080p" or norm_codec != "h264":
+            cmd = f"{cmd} {norm_res} {norm_codec}"
         return await self._send_binary_command(
-            f"CAPTURE {cleanup_flag} {int(timeout_ms)}",
+            cmd,
             timeout=socket_timeout,
             require_auth=True,
         )
 
-    async def open_stream(
+    async def _open_framed_stream(
         self,
-        max_duration_sec: int = PS5_STREAM_DEFAULT_SEC,
+        command: str,
+        *,
+        max_duration_sec: int,
         timeout: float = 15.0,
     ) -> PS5StreamReader:
-        """Autentica com PIN, inicia STREAM <max_sec> e devolve o leitor de frames H.264."""
-        if not isinstance(max_duration_sec, int) or isinstance(max_duration_sec, bool):
-            raise ValueError("max_duration_sec deve ser um inteiro")
-        if not (1 <= max_duration_sec <= PS5_STREAM_MAX_SEC):
-            raise ValueError(
-                f"max_duration_sec deve estar entre 1 e {PS5_STREAM_MAX_SEC}, "
-                f"recebido {max_duration_sec}"
-            )
-
         reader, writer = await self._connect(
             self.shot_port, timeout=min(self.connect_timeout, timeout)
         )
         try:
             await self._authenticate(reader, writer, timeout=min(5.0, timeout))
-            writer.write(f"STREAM {max_duration_sec}\n".encode("ascii"))
+            writer.write(f"{command}\n".encode("ascii"))
             await asyncio.wait_for(writer.drain(), timeout=timeout)
 
             header_bytes = await asyncio.wait_for(
@@ -615,7 +778,7 @@ class PS5ShotClient:
 
             if data_len != 0:
                 raise PS5ProtocolError(
-                    f"Esperado data_len=0 no cabeçalho STREAM, recebido {data_len}"
+                    f"Esperado data_len=0 no cabeçalho '{command}', recebido {data_len}"
                 )
             if filename_len > MAX_FILENAME_LEN:
                 raise PS5ProtocolError(f"Filename length exceeds limit: {filename_len}")
@@ -643,16 +806,78 @@ class PS5ShotClient:
                 raise
             if isinstance(exc, asyncio.IncompleteReadError):
                 raise PS5ProtocolError(
-                    f"Cabeçalho STREAM truncado: {len(exc.partial)} de {exc.expected} bytes"
+                    f"Cabeçalho truncado em '{command}': {len(exc.partial)} de {exc.expected} bytes"
                 ) from exc
             if isinstance(exc, asyncio.TimeoutError):
                 raise PS5TimeoutError(
                     ShotStatus.TIMEOUT,
-                    f"Tempo esgotado iniciando STREAM ({timeout:.1f}s)",
+                    f"Tempo esgotado iniciando '{command}' ({timeout:.1f}s)",
                 ) from exc
             if isinstance(exc, OSError):
-                raise PS5ConnectionError(f"Erro de I/O iniciando STREAM: {exc}") from exc
+                raise PS5ConnectionError(f"Erro de I/O iniciando '{command}': {exc}") from exc
             raise
+
+    async def open_stream(
+        self,
+        max_duration_sec: int = PS5_STREAM_DEFAULT_SEC,
+        *,
+        resolution: ResolutionLiteral = "1080p",
+        codec: CodecLiteral = "h264",
+        audio: bool = False,
+        timeout: float = 15.0,
+    ) -> PS5StreamReader:
+        """Autentica com PIN, inicia STREAM e devolve o leitor de frames (vídeo + áudio opcional)."""
+        if not isinstance(max_duration_sec, int) or isinstance(max_duration_sec, bool):
+            raise ValueError("max_duration_sec deve ser um inteiro")
+        if not (1 <= max_duration_sec <= PS5_STREAM_MAX_SEC):
+            raise ValueError(
+                f"max_duration_sec deve estar entre 1 e {PS5_STREAM_MAX_SEC}, "
+                f"recebido {max_duration_sec}"
+            )
+        norm_res, norm_codec = self._validate_res_codec(resolution, codec)
+        cmd = f"STREAM {max_duration_sec}"
+        if norm_res != "1080p" or norm_codec != "h264" or audio:
+            cmd = f"{cmd} {norm_res} {norm_codec} {1 if audio else 0}"
+        return await self._open_framed_stream(
+            cmd,
+            max_duration_sec=max_duration_sec,
+            timeout=timeout,
+        )
+
+    async def open_burst(
+        self,
+        duration_ms: int = PS5_BURST_DEFAULT_MS,
+        max_frames: int = PS5_BURST_DEFAULT_FRAMES,
+        *,
+        resolution: ResolutionLiteral = "1080p",
+        codec: CodecLiteral = "h264",
+        audio: bool = False,
+        timeout: float = 15.0,
+    ) -> PS5StreamReader:
+        """Autentica com PIN, inicia BURST e devolve o leitor de frames (vídeo + áudio opcional)."""
+        if not isinstance(duration_ms, int) or isinstance(duration_ms, bool):
+            raise ValueError("duration_ms deve ser um inteiro")
+        if not (PS5_BURST_MIN_MS <= duration_ms <= PS5_BURST_MAX_MS):
+            raise ValueError(
+                f"duration_ms deve estar entre {PS5_BURST_MIN_MS} e {PS5_BURST_MAX_MS}, "
+                f"recebido {duration_ms}"
+            )
+        if not isinstance(max_frames, int) or isinstance(max_frames, bool):
+            raise ValueError("max_frames deve ser um inteiro")
+        if not (1 <= max_frames <= PS5_BURST_MAX_FRAMES):
+            raise ValueError(
+                f"max_frames deve estar entre 1 e {PS5_BURST_MAX_FRAMES}, "
+                f"recebido {max_frames}"
+            )
+        norm_res, norm_codec = self._validate_res_codec(resolution, codec)
+        cmd = f"BURST {duration_ms} {max_frames}"
+        if norm_res != "1080p" or norm_codec != "h264" or audio:
+            cmd = f"{cmd} {norm_res} {norm_codec} {1 if audio else 0}"
+        return await self._open_framed_stream(
+            cmd,
+            max_duration_sec=max(1, (duration_ms + 999) // 1000),
+            timeout=timeout,
+        )
 
     async def latest(self, timeout: float = 15.0) -> ShotResponse:
         """Autentica com PIN e busca a captura mais recente em /user/av_contents/photo/."""

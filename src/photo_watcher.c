@@ -105,6 +105,361 @@ shot_parse_stream_max_sec(const char *args, uint32_t *out_max_sec) {
     return true;
 }
 
+static bool
+parse_u32_token(const char **cursor, uint32_t min_val, uint32_t max_val, uint32_t *out) {
+    const char *p = *cursor;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (!isdigit((unsigned char)*p)) {
+        return false;
+    }
+
+    errno = 0;
+    char *end = NULL;
+    unsigned long val = strtoul(p, &end, 10);
+    if (errno == ERANGE || end == p) {
+        return false;
+    }
+    if (*end != '\0' && *end != ' ' && *end != '\t') {
+        return false;
+    }
+    if (val < (unsigned long)min_val || val > (unsigned long)max_val) {
+        return false;
+    }
+
+    *out = (uint32_t)val;
+    *cursor = end;
+    return true;
+}
+
+static bool
+extract_token(const char **cursor, char *out, size_t cap) {
+    const char *p = *cursor;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p == '\0') {
+        return false;
+    }
+    size_t len = 0;
+    while (*p != '\0' && *p != ' ' && *p != '\t') {
+        if (len + 1 >= cap) {
+            return false;
+        }
+        out[len++] = *p++;
+    }
+    out[len] = '\0';
+    *cursor = p;
+    return true;
+}
+
+bool
+shot_parse_resolution(const char *tok, AvcapResolution *out_res) {
+    if (!tok || !out_res) {
+        return false;
+    }
+    if (strcasecmp(tok, "720p") == 0 || strcmp(tok, "720") == 0) {
+        *out_res = AVCAP_RES_720P;
+        return true;
+    }
+    if (strcasecmp(tok, "1080p") == 0 || strcmp(tok, "1080") == 0) {
+        *out_res = AVCAP_RES_1080P;
+        return true;
+    }
+    if (strcasecmp(tok, "1440p") == 0 || strcmp(tok, "1440") == 0) {
+        *out_res = AVCAP_RES_1440P;
+        return true;
+    }
+    if (strcasecmp(tok, "4k") == 0 || strcasecmp(tok, "2160p") == 0 || strcmp(tok, "2160") == 0) {
+        *out_res = AVCAP_RES_4K;
+        return true;
+    }
+    return false;
+}
+
+bool
+shot_parse_codec(const char *tok, AvcapCodec *out_codec) {
+    if (!tok || !out_codec) {
+        return false;
+    }
+    if (strcasecmp(tok, "h264") == 0 || strcasecmp(tok, "avc") == 0) {
+        *out_codec = AVCAP_CODEC_H264;
+        return true;
+    }
+    if (strcasecmp(tok, "hevc") == 0 || strcasecmp(tok, "h265") == 0) {
+        *out_codec = AVCAP_CODEC_HEVC;
+        return true;
+    }
+    return false;
+}
+
+const char *
+shot_resolution_name(AvcapResolution res) {
+    switch (res) {
+    case AVCAP_RES_720P:  return "720p";
+    case AVCAP_RES_1440P: return "1440p";
+    case AVCAP_RES_4K:    return "4k";
+    case AVCAP_RES_1080P:
+    default:              return "1080p";
+    }
+}
+
+const char *
+shot_codec_name(AvcapCodec codec) {
+    return (codec == AVCAP_CODEC_HEVC) ? "hevc" : "h264";
+}
+
+static bool
+parse_bool_flag_token(const char *tok, bool *out) {
+    if (!tok || !out) {
+        return false;
+    }
+    if (strcmp(tok, "0") == 0 || strcasecmp(tok, "false") == 0 || strcasecmp(tok, "noaudio") == 0) {
+        *out = false;
+        return true;
+    }
+    if (strcmp(tok, "1") == 0 || strcasecmp(tok, "true") == 0 || strcasecmp(tok, "audio") == 0) {
+        *out = true;
+        return true;
+    }
+    return false;
+}
+
+bool
+shot_parse_capture_args(const char *args, ShotCaptureArgs *out) {
+    if (!out) {
+        return false;
+    }
+    out->cleanup = 1;
+    out->timeout_ms = 5000U;
+    out->resolution = AVCAP_RES_1080P;
+    out->codec = AVCAP_CODEC_H264;
+
+    if (!args) {
+        return true;
+    }
+    const char *p = args;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p == '\0') {
+        return true;
+    }
+
+    uint32_t cleanup_u = 1U;
+    if (!parse_u32_token(&p, 0U, 1U, &cleanup_u)) {
+        return false;
+    }
+    out->cleanup = (int)cleanup_u;
+
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p == '\0') {
+        return true;
+    }
+
+    uint32_t timeout_u = 5000U;
+    if (!parse_u32_token(&p, 1U, 60000U, &timeout_u)) {
+        return false;
+    }
+    out->timeout_ms = timeout_u;
+
+    char tok[32];
+    if (!extract_token(&p, tok, sizeof(tok))) {
+        return true;
+    }
+    if (!shot_parse_resolution(tok, &out->resolution)) {
+        return false;
+    }
+    if (!extract_token(&p, tok, sizeof(tok))) {
+        return true;
+    }
+    if (!shot_parse_codec(tok, &out->codec)) {
+        return false;
+    }
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    return (*p == '\0');
+}
+
+bool
+shot_parse_stream_args(const char *args, ShotStreamArgs *out) {
+    if (!out) {
+        return false;
+    }
+    out->max_sec = PS5_STREAM_DEFAULT_SEC;
+    out->resolution = AVCAP_RES_1080P;
+    out->codec = AVCAP_CODEC_H264;
+    out->audio = false;
+
+    if (!args) {
+        return true;
+    }
+    const char *p = args;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p == '\0') {
+        return true;
+    }
+
+    if (!parse_u32_token(&p, 1U, PS5_STREAM_MAX_SEC, &out->max_sec)) {
+        return false;
+    }
+
+    char tok[32];
+    if (!extract_token(&p, tok, sizeof(tok))) {
+        return true;
+    }
+    if (!shot_parse_resolution(tok, &out->resolution)) {
+        return false;
+    }
+    if (!extract_token(&p, tok, sizeof(tok))) {
+        return true;
+    }
+    if (!shot_parse_codec(tok, &out->codec)) {
+        return false;
+    }
+    if (!extract_token(&p, tok, sizeof(tok))) {
+        return true;
+    }
+    if (!parse_bool_flag_token(tok, &out->audio)) {
+        return false;
+    }
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    return (*p == '\0');
+}
+
+bool
+shot_parse_burst_args_ex(const char *args, ShotBurstArgs *out) {
+    if (!out) {
+        return false;
+    }
+    out->duration_ms = PS5_BURST_DEFAULT_MS;
+    out->max_frames = PS5_BURST_DEFAULT_FRAMES;
+    out->resolution = AVCAP_RES_1080P;
+    out->codec = AVCAP_CODEC_H264;
+    out->audio = false;
+
+    if (!args) {
+        return true;
+    }
+    const char *p = args;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p == '\0') {
+        return true;
+    }
+
+    if (!parse_u32_token(&p, PS5_BURST_MIN_MS, PS5_BURST_MAX_MS, &out->duration_ms)) {
+        return false;
+    }
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p == '\0') {
+        return true;
+    }
+    if (!parse_u32_token(&p, 1U, PS5_BURST_MAX_FRAMES, &out->max_frames)) {
+        return false;
+    }
+
+    char tok[32];
+    if (!extract_token(&p, tok, sizeof(tok))) {
+        return true;
+    }
+    if (!shot_parse_resolution(tok, &out->resolution)) {
+        return false;
+    }
+    if (!extract_token(&p, tok, sizeof(tok))) {
+        return true;
+    }
+    if (!shot_parse_codec(tok, &out->codec)) {
+        return false;
+    }
+    if (!extract_token(&p, tok, sizeof(tok))) {
+        return true;
+    }
+    if (!parse_bool_flag_token(tok, &out->audio)) {
+        return false;
+    }
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    return (*p == '\0');
+}
+
+bool
+shot_parse_burst_args(const char *args,
+                      uint32_t *out_duration_ms,
+                      uint32_t *out_max_frames) {
+    if (!out_duration_ms || !out_max_frames) {
+        return false;
+    }
+    ShotBurstArgs parsed;
+    if (!shot_parse_burst_args_ex(args, &parsed)) {
+        return false;
+    }
+    *out_duration_ms = parsed.duration_ms;
+    *out_max_frames = parsed.max_frames;
+    return true;
+}
+
+void
+shot_parse_cli_args(int argc, char **argv, uint16_t *out_port, bool *out_quiet) {
+    if (out_port) {
+        *out_port = PS5_SHOTD_DEFAULT_PORT;
+    }
+    if (out_quiet) {
+        *out_quiet = false;
+    }
+    if (!argv || argc <= 1) {
+        return;
+    }
+
+    for (int i = 1; i < argc; ++i) {
+        const char *arg = argv[i];
+        if (!arg || !arg[0]) {
+            continue;
+        }
+        if (strcmp(arg, "--quiet") == 0 || strcmp(arg, "-q") == 0) {
+            if (out_quiet) {
+                *out_quiet = true;
+            }
+            continue;
+        }
+        if (isdigit((unsigned char)arg[0])) {
+            errno = 0;
+            char *end = NULL;
+            unsigned long parsed = strtoul(arg, &end, 10);
+            if (errno != ERANGE && end != arg && *end == '\0' &&
+                parsed >= 1UL && parsed <= 65535UL && out_port) {
+                *out_port = (uint16_t)parsed;
+            }
+        }
+    }
+}
+
+bool
+shot_has_quiet_marker(const char *data_dir) {
+    if (!data_dir || !data_dir[0]) {
+        return false;
+    }
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/%s", data_dir, PS5_SHOTD_QUIET_FILE);
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        return false;
+    }
+    struct stat st;
+    return (stat(path, &st) == 0);
+}
+
 ShotFormat
 photo_watcher_detect_format(const char *filename) {
     if (!filename) {
@@ -125,6 +480,9 @@ photo_watcher_detect_format(const char *filename) {
     }
     if (strcasecmp(dot, ".h264") == 0 || strcasecmp(dot, ".264") == 0) {
         return SHOT_FMT_H264;
+    }
+    if (strcasecmp(dot, ".hevc") == 0 || strcasecmp(dot, ".h265") == 0 || strcasecmp(dot, ".265") == 0) {
+        return SHOT_FMT_HEVC;
     }
     return SHOT_FMT_UNKNOWN;
 }

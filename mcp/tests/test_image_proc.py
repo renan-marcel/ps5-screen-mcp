@@ -173,3 +173,56 @@ def test_invalid_arguments() -> None:
         process_screenshot(raw, quality=0)
     with pytest.raises(ValueError, match="max_width"):
         process_screenshot(raw, max_width=-10)
+
+
+def test_crop_applied_before_resize_and_bounds_validation() -> None:
+    # Imagem 1920x1080 azul com um quadrado vermelho no canto superior direito (FPS counter)
+    img = Image.new("RGB", (1920, 1080), color=(20, 40, 200))
+    for y in range(20, 120):
+        for x in range(1600, 1800):
+            img.putpixel((x, y), (240, 20, 20))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    raw = buf.getvalue()
+
+    # 1. Crop pequeno (200x100) com max_width=1280 -> mantém 200x100 sem downscale
+    cropped = process_screenshot(
+        raw,
+        source_format=ShotFormat.PNG,
+        max_width=1280,
+        output_format="png",
+        crop={"x": 1600, "y": 20, "w": 200, "h": 100},
+    )
+    assert cropped.original_width == 1920
+    assert cropped.original_height == 1080
+    assert cropped.output_width == 200
+    assert cropped.output_height == 100
+    assert cropped.crop is not None
+    assert cropped.crop.to_dict() == {"x": 1600, "y": 20, "w": 200, "h": 100}
+    with Image.open(io.BytesIO(cropped.data)) as out_im:
+        assert out_im.size == (200, 100)
+        r, g, b = out_im.getpixel((100, 50))
+        assert r > 220 and g < 40 and b < 40
+
+    # 2. Crop maior que max_width -> recorta primeiro e depois redimensiona proporcionalmente
+    cropped_scaled = process_screenshot(
+        raw,
+        source_format=ShotFormat.PNG,
+        max_width=800,
+        output_format="png",
+        crop={"x": 0, "y": 0, "w": 1600, "h": 800},
+    )
+    assert cropped_scaled.output_width == 800
+    assert cropped_scaled.output_height == 400
+
+    # 3. Erros de validação de crop
+    with pytest.raises(ValueError, match="excede os limites"):
+        process_screenshot(raw, crop={"x": 1800, "y": 0, "w": 200, "h": 100})
+    with pytest.raises(ValueError, match="negativos"):
+        process_screenshot(raw, crop={"x": -1, "y": 0, "w": 100, "h": 100})
+    with pytest.raises(ValueError, match="> 0"):
+        process_screenshot(raw, crop={"x": 0, "y": 0, "w": 0, "h": 100})
+    with pytest.raises(ValueError, match="chaves"):
+        process_screenshot(raw, crop={"x": 0, "y": 0, "w": 100})
+    with pytest.raises(ValueError, match="inteiro"):
+        process_screenshot(raw, crop={"x": True, "y": 0, "w": 100, "h": 100})

@@ -1,6 +1,6 @@
 # Arquitetura — `ps5-screen-mcp`
 
-> Documento de referência técnica pensado para onboarding rápido de agentes de IA e desenvolvedores no repositório `renan-marcel/ps5-screen-mcp` (`v0.2.0`).
+> Documento de referência técnica pensado para onboarding rápido de agentes de IA e desenvolvedores no repositório `renan-marcel/ps5-screen-mcp` (`v0.3.0`).
 
 ---
 
@@ -62,13 +62,14 @@ ps5-screen-mcp/
 │   └── sdk.ref                       # Commit fixado do ps5-payload-sdk em Pharaoh2k/ps5debug-NG
 ├── .github/workflows/build.yml       # CI: valida sincronia de versões, compila/testa no Docker, gera SHA256SUMS e Release em tags v*
 ├── src/                              # Payload C11 residente do PS5 (ps5-shotd.elf)
-│   ├── protocol.h                    # Versão, constantes, ShotHeader (24 B), StreamFrameHeader (16 B) e parser de STREAM
-│   ├── main.c                        # Loop TCP :9095, parser de comandos (incl. STREAM), sinais, toast, Rest Mode
+│   ├── protocol.h                    # Versão, constantes, ShotHeader (24 B), StreamFrameHeader (16 B), parsers STREAM/BURST/CLI
+│   ├── avcap_config.h / .c           # Perfis libSceAvcap2 por firmware (4.xx 0x230, 5.xx 0x298, 6-8.xx 0x2a8, 9.xx, 10.xx, 11-13.39, 13.40+)
+│   ├── main.c                        # Loop TCP :9095, comandos (incl. STREAM/BURST), --quiet/marker, sinais, toast, Rest Mode
 │   ├── pin.h / pin.c                 # PIN de 6 dígitos em /data/ps5-screen-mcp/pin.txt, comparação tempo constante, lockout 30s
-│   ├── capture_backend.h / .c        # Sessão compartilhada Avcap2 + RA (single-shot CAPTURE e streaming STREAM), PROBE, notify
-│   └── photo_watcher.h / .c          # Varredura de /user/av_contents/photo/ (LATEST), streaming 64 KiB e validação de STREAM
+│   ├── capture_backend.h / .c        # Sessão compartilhada Avcap2 + RA (CAPTURE, BURST e STREAM), fallback de slices, PROBE, notify
+│   └── photo_watcher.h / .c          # Varredura de /user/av_contents/photo/ (LATEST), streaming 64 KiB e parsers portáveis
 ├── tests/
-│   └── test_unit.c                   # Testes C no host (ShotHeader, StreamFrameHeader, parser STREAM, extensões, PIN)
+│   └── test_unit.c                   # Testes C no host (headers, perfis FW 4.xx..13.60, STREAM/BURST, --quiet/marker, extensões, PIN)
 ├── mcp/                              # Pacote Python do servidor MCP (ps5-screenshot-mcp)
 │   ├── pyproject.toml                # setuptools>=77, versão sincronizada com src/protocol.h, deps mcp/pillow/av + extra [hdr]
 │   ├── README.md                     # README embarcado no wheel
@@ -99,8 +100,8 @@ Compilado em C11 (`-std=gnu11 -Wall -Wextra -Werror -O2`) com `prospero-clang` d
 - **Substituição limpa de instância (`capture_backend_replace_previous`)**: define o nome da thread como `"ps5-shotd.elf"` (`SYS_thr_set_name`), varre processos via `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PROC)` e envia `SIGTERM` para qualquer instância anterior de `ps5-shotd.elf`.
 - **Inicialização de PIN (`pin_init`)**: carrega ou gera `/data/ps5-screen-mcp/pin.txt`.
 - **Bind resiliente (`listen_retry`)**: tenta fazer `bind`/`listen` na porta `9095` (ou `argv[1]`) até 10 vezes (intervalo de 500 ms) para aguardar o encerramento da instância anterior.
-- **Notificação nativa na TV**: descobre o IP local sem emitir pacotes (UDP `connect` para `192.0.2.1:9` + `getsockname`) e exibe via `sceKernelSendNotificationRequest`:
-  `ps5-shotd <versão>\n<IP>:<porta>\nPIN: <6 dígitos>`.
+- **Notificação nativa na TV (com modo `--quiet`)**: descobre o IP local sem emitir pacotes (UDP `connect` para `192.0.2.1:9` + `getsockname`) e exibe via `sceKernelSendNotificationRequest`:
+  `ps5-shotd <versão>\n<IP>:<porta>\nPIN: <6 dígitos>`. Se `--quiet`/`-q` for passado na CLI ou se `/data/ps5-screen-mcp/quiet` existir, o toast de inicialização é suprimido (`PROBE` reporta `quiet=1`).
 - **Loop sequencial + recuperação pós-Rest Mode**: atende clientes TCP um por vez com `SO_RCVTIMEO`/`SO_SNDTIMEO` de 30 s. Se `accept()` falhar com erro diferente de `EINTR` (comum após sair do Rest Mode), fecha o socket e tenta reabrir a escuta continuamente até voltar ou receber `SIGTERM`/`SIGINT`/`SHUTDOWN`.
 
 ### 3.2. Autenticação por PIN (`src/pin.c`)
@@ -127,27 +128,26 @@ Símbolos resolvidos:
   - `ra_unregister`: `LqmYZGB-UEQ`
   - `ra_request`: `CYjfezkWcaE`
   - `ra_list`: `fBX+DBOwNis`
-- **`libSceAvcap2.sprx`** por nome (`kernel_dynlib_dlsym`):
-  - `sceAvcap2Initialize`, `sceAvcap2Terminate`, `sceAvcap2GetVideoOutMode`, `sceAvcap2OpenVideo`, `sceAvcap2Start`, `sceAvcap2Stop`, `sceAvcap2Close`, `sceAvcap2GetNonVclNalUnitStream`, `sceAvcap2ReadVideo`.
+- **`libSceAvcap2.sprx`** por nome (`kernel_dynlib_dlsym`) e NIDs opcionais:
+  - Obrigatórios: `sceAvcap2Initialize`, `sceAvcap2Terminate`, `sceAvcap2GetVideoOutMode`, `sceAvcap2OpenVideo`, `sceAvcap2Start`, `sceAvcap2Stop`, `sceAvcap2Close`, `sceAvcap2GetNonVclNalUnitStream`, `sceAvcap2ReadVideo`.
+  - Opcionais (reportados em `PROBE` como `hevc_ok` e `audio_ok`): `sceAvcap2ReadVideo2` (HEVC), `sceAvcap2OpenAudio` / `sceAvcap2ReadAudio` (áudio PCM float32 stereo 48 kHz), e NIDs de memória HEVC (`yN0w4tWivqs` reserve / `96UQhNnBlxc` free para FW `>= 11.00`).
 
-#### Layout da struct de configuração do `libSceAvcap2` (`build_h264_1080p_config`)
-- Buffer de `0x300` bytes (`AVCAP_RECORD_CAPACITY`), struct base `0x2e0` ajustada por `avcap_record_shift(fw)`:
-  - `fw < 0x10000000` (`< 10.00`): `-0x20` (controle por QP em `0x160`)
-  - `0x10000000 <= fw < 0x11000000` (`10.xx`): `-0x18` (controle por QP em `0x178`)
-  - `0x11000000 <= fw < 0x13400000` (`11.00–13.39`): `0` (`0x2e0`)
-  - `0x13400000 <= fw < 0x14000000` (`13.40–13.99`): `+8` (`0x2e8`, validado em hardware real no **13.60**)
-- Parâmetros configurados:
-  - `0x10`: `0` (standard video)
-  - `0x14`: `2` (purpose: Remote Play)
-  - `0x18`: `4` (resolução `1920x1080`)
-  - `0x1c`: `1` (timing `60 fps`)
-  - `0x20`: `0` (8-bit SDR)
-  - `0x24`: `0` (codec H.264)
-  - `0x28`: `180` (`AVCAP_RESOURCE_2K`)
-  - `0x94`: `60` (intervalo IDR)
-  - `0x2a0 + shift`: `video_out_mode` retornado por `sceAvcap2GetVideoOutMode`
-  - `0x2a4 + shift`: `2` (tela compositada, incluindo Home UI e jogos)
-- *Nota sobre firmwares antigos*: layouts dedicados para `4.03` (`0x230`), `5.xx` (`0x298`) e `6.xx–8.xx` (`0x2a8`) ainda **não** estão implementados e constam na Fase 1 do `ROADMAP.md`.
+#### Layout da struct de configuração do `libSceAvcap2` (`src/avcap_config.c`)
+Módulo portável (testado em C sob ASan/UBSan no host) que seleciona automaticamente o perfil via `avcap_select_profile(fw)` e constrói o request H.264 `1920x1080@60fps` 8-bit SDR (tela compositada, incluindo Home UI e jogos) via `avcap_build_h264_1080p_config`:
+- **`fw_4xx` (`4.00–4.51`, `0x230` bytes)**: rate `@0x90/0x68`, image `@0x148/0xe8` (`w@0x168`, `h@0x16c`, paste `@0x190`), `video_out_mode@0x218`, mask tail `0x14`.
+- **`fw_5xx` (`5.00–5.50`, `0x298` bytes)**: rate `@0x90/0xd0`, mode `@0x160`, image `@0x1b0/0xe8` (`w@0x1d0`, `h@0x1d4`, paste `@0x1f8`), `video_out_mode@0x280`, mask tail `0x14`.
+- **`fw_6xx_8xx` (`6.00–8.xx`, `0x2a8` bytes)**: mesma base `5.xx` com image `@0x1b0/0xf8` e sub-bloco extra `@0x298` (`0x10` bytes, `0x2a4=0x6e`).
+- **`fw_9xx` (`9.00–9.60`, `0x2c0` bytes)**: base `0x2e0` com `shift = -0x20`, controle QP em `0x160`, `video_out_mode@0x280`, campos de slice H.264 (`0x40..0x48`) com fallback automático sem slices caso `OpenVideo` recuse.
+- **`fw_10xx` (`10.00–10.60`, `0x2c8` bytes)**: base `0x2e0` com `shift = -0x18`, controle QP em `0x178`, `video_out_mode@0x288`, com fallback automático de slices.
+- **`fw_11xx_1339` (`11.00–13.39`, `0x2e0` bytes)**: base `0x2e0`, controle por bitrate (`15/20 Mbps`), `video_out_mode@0x2a0`.
+- **`fw_1340_plus` (`13.40+`, `0x2e8` bytes)**: base `0x2e0` com `shift = +8`, `video_out_mode@0x2a8` (**validado em hardware real no 13.60**).
+
+O comando `PROBE` reporta `fw_profile=<nome> record_size=0x<hex> mode_off=0x<hex> quiet=<0|1> hevc_ok=<0|1> audio_ok=<0|1>`.
+- **Troca de resolução e codec (`avcap_build_video_config`)**:
+  - `720p` (`3`) e `1080p` (`4`) usam o recurso `180` (`scanin[2K]`); `1440p` (`5`) e `4k` (`6`) usam o recurso `182` (`scanin[4K]`).
+  - Em `HEVC` (`codec=1`), `>= 1440p` usa `purpose=6` (VideoChat, preset 300), reserva memória do encoder via `yN0w4tWivqs` em FW `>= 11.00` (liberada via `96UQhNnBlxc` em `avcap_session_close` após `av_close` e antes de `av_terminate`), reordena os headers para `VPS, SPS, PPS` e lê via `sceAvcap2ReadVideo2`.
+- **Áudio opcional (`avcap_build_audio_config`)**:
+  - `sceAvcap2OpenAudio` com `encoder=0` (PCM float32 stereo 48 kHz), `purpose=2` e `field_1c = resource_id` (`180` ou `182`). Pacotes são intercalados no stream com `STREAM_FLAG_AUDIO` (`bit 1`) e convertidos para AAC no MP4 pelo host via `PyAV` (`AudioResampler` `flt -> fltp`).
 
 #### Máquina de estados de captura (`avcap_session_open` / `avcap_session_close`)
 A aquisição e liberação do recurso `180` + `libSceAvcap2` é centralizada em `avcap_session_t`, reutilizada tanto por `capture_backend_capture_h264` quanto por `capture_backend_stream_h264`:
@@ -183,6 +183,7 @@ A conexão aceita comandos ASCII terminados por `\n` (`\r` é ignorado). Em coma
 | `PROBE` | Não | `OK <fw> backend=avcap2 photo_ok=<0\|1> ready=<0\|1> mod_* ra_offs=* ra_list=* mode=*\n` | — |
 | `AUTH <pin>` | — | `OK AUTH\n` | `ERR 401 BAD_PIN\n` ou `ERR 429 LOCKED\n` |
 | `CAPTURE <cleanup:0\|1> <timeout_ms>` | Sim | `ShotHeader` (24B) + `filename` + bytes H.264 | `ShotHeader` com `status != 0` (`filename_len=0`, `data_len=0`) |
+| `BURST [duration_ms [max_frames]]` | Sim | `ShotHeader` (`data_len=0`) + `"avcap2_burst.h264"` + `StreamFrameHeader` + H.264 até EOS (`data_len=0`) | `ShotHeader` com `status != 0` (`SHOT_ERR_INVALID_ARG` se fora de `200..5000 ms` / `1..30`) |
 | `STREAM [max_sec]` | Sim | `ShotHeader` (`data_len=0`) + `"avcap2_stream.h264"` + sequência de `StreamFrameHeader` (16B) + frame H.264 até EOS (`data_len=0`) | `ShotHeader` com `status != 0` (`SHOT_ERR_INVALID_ARG` se fora de `1..120`) |
 | `STOP` *(dentro de `STREAM`)* | *(sessão ativa)* | Envia `StreamFrameHeader` sentinela (`data_len=0`), encerra stream e libera recurso `180` | — |
 | `LATEST` | Sim | `ShotHeader` (24B) + `filename` + bytes do arquivo | `ShotHeader` com `status != 0` |
@@ -197,16 +198,16 @@ A conexão aceita comandos ASCII terminados por `\n` (`\r` é ignorado). Em coma
 typedef struct __attribute__((packed)) ShotHeader {
     uint32_t magic;        /* 0x50533553 ("PS5S") */
     uint32_t status;       /* 0 = OK; 1..9 = ShotStatus; 0x80000000+ = erro SCE bruto */
-    uint32_t format;       /* 0=UNKNOWN, 1=PNG, 2=JPG, 3=JXR, 4=H264 */
+    uint32_t format;       /* 0=UNKNOWN, 1=PNG, 2=JPG, 3=JXR, 4=H264, 5=HEVC */
     uint32_t filename_len; /* bytes UTF-8 de filename logo após o header (sem NUL) */
-    uint64_t data_len;     /* bytes brutos do payload logo após filename; 0 no modo STREAM */
+    uint64_t data_len;     /* bytes brutos do payload logo após filename; 0 em STREAM/BURST */
 } ShotHeader;
 
-/* Cabeçalho por frame no modo STREAM (Little-Endian, packed, 16 bytes — <QII) */
+/* Cabeçalho por pacote em STREAM/BURST (Little-Endian, packed, 16 bytes — <QII) */
 typedef struct __attribute__((packed)) StreamFrameHeader {
     uint64_t pts_us;   /* timestamp relativo ao início do stream em microssegundos */
-    uint32_t flags;    /* bit 0 (STREAM_FLAG_IDR = 1) se contiver NAL IDR */
-    uint32_t data_len; /* bytes H.264 Annex-B seguintes; 0 = EOS (fim limpo) */
+    uint32_t flags;    /* bit 0 = IDR; bit 1 (STREAM_FLAG_AUDIO) = PCM float32 stereo 48kHz */
+    uint32_t data_len; /* bytes do pacote seguintes; 0 = EOS (fim limpo) */
 } StreamFrameHeader;
 ```
 
@@ -236,6 +237,7 @@ Empacotado com `setuptools>=77` (`Python >= 3.11`), entrypoint `ps5-screenshot-m
 - `PS5_ELFLDR_PORT` *(padrão `9021`)*: porta TCP do ELF loader para deploy.
 - `PS5_PAYLOAD_PATH` *(opcional)*: caminho padrão do `ps5-shotd.elf` para `ps5_deploy_payload`.
 - `PS5_CLIPS_DIR` *(opcional)*: diretório local para salvar os `.mp4` gravados (padrão: `<tempdir>/ps5-screen-mcp-clips`).
+- `PS5_TARGETS` / `PS5_TARGETS_FILE` / `PS5_DEFAULT_TARGET` *(opcionais — modo multi-console)*: habilitam seleção de console por nome via parâmetro `target` nas tools MCP e isolam sessões do `RecordingManager` por `target`. Quando não definidos, o servidor opera 100% no modo clássico (`PS5_HOST` + `PS5_SHOT_PIN`).
 
 ### 5.2. Cliente TCP Assíncrono (`mcp/src/ps5_screenshot_mcp/client.py`)
 - Usa `asyncio.open_connection` + `readexactly` com tetos de segurança (`MAX_FILENAME_LEN = 4096`, `MAX_IMAGE_BYTES = 128 MiB`, `MAX_STREAM_FRAME_BYTES = 16 MiB`).
@@ -262,8 +264,9 @@ Usa a API **MCP Python SDK v2** (`from mcp.server import MCPServer`, `Context`, 
 
 | Tool | Anotação | Parâmetros principais | Retorno |
 | :--- | :---: | :--- | :--- |
-| `ps5_take_screenshot` | `READ` | `cleanup=True`, `max_width=1280`, `output_format`, `quality=85`, `timeout_ms=5000`, `save_local_path=None` | `[ImageContent, TextContent(JSON)]` |
-| `ps5_get_latest_screenshot` | `READ` | `max_width=1280`, `output_format`, `quality=85` | `[ImageContent, TextContent(JSON)]` |
+| `ps5_take_screenshot` | `READ` | `cleanup=True`, `max_width=1280`, `output_format`, `quality=85`, `timeout_ms=5000`, `crop=None`, `save_local_path=None` | `[ImageContent, TextContent(JSON)]` |
+| `ps5_take_burst` | `READ` | `duration_ms=1500` (`200..5000`), `max_frames=6` (`1..30`), `return_mode="grid"\|"frames"`, `max_width=1280`, `output_format`, `quality=85`, `crop=None`, `save_local_path=None` | `[ImageContent..., TextContent(JSON)]` |
+| `ps5_get_latest_screenshot` | `READ` | `max_width=1280`, `output_format`, `quality=85`, `crop=None` | `[ImageContent, TextContent(JSON)]` |
 | `ps5_screenshot_status` | `READ` | `run_probe=False` | JSON (`status`, `daemon_version`, `firmware`, `recording_state`, `probe` opcional) |
 | `ps5_deploy_payload` | `ACTION` | `payload_path=None` | JSON (`status`, `bytes_sent`, `daemon_version`, `firmware`, `ping_latency_ms`) |
 | `ps5_start_recording` | `ACTION` | `max_duration_sec=30` (`1..120`), `label=None` | JSON (`recording_id`, `started_at`, `max_duration_sec`, `status="recording"`) |
