@@ -9,7 +9,7 @@ Captura screenshots ao vivo da tela de um PS5 desbloqueado (Home ou jogos) diret
   [Google Antigravity e Gemini CLI](#google-antigravity-e-gemini-cli) · [GitHub Copilot e VS Code](#github-copilot-e-vs-code) ·
   [Cursor e Grok Build](#cursor-e-grok-build) · [Devin (antigo Windsurf)](#devin-antigo-windsurf) · [Outros](#outros-clientes)
 - [O que pedir](#o-que-pedir) · [Problemas comuns](#problemas-comuns)
-- [Protocolo TCP](#protocolo-tcp) · [Limites](#limites) · [Compilar](#compilar)
+- [Protocolo TCP](#protocolo-tcp) · [Limites](#limites) · [Compilar](#compilar) · [Roadmap](ROADMAP.md)
 
 ## Começar
 
