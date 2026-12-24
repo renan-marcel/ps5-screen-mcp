@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import io
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -22,6 +23,61 @@ class HDRSupportError(ValueError):
 
 
 @dataclass(frozen=True)
+class CropRegion:
+    """Região de recorte em pixels no frame original (aplicada antes do resize)."""
+
+    x: int
+    y: int
+    w: int
+    h: int
+
+    def to_dict(self) -> dict[str, int]:
+        return {"x": self.x, "y": self.y, "w": self.w, "h": self.h}
+
+
+def parse_crop(crop: CropRegion | Mapping[str, Any] | None) -> CropRegion | None:
+    """Valida e normaliza um recorte opcional {x, y, w, h}."""
+    if crop is None:
+        return None
+    if isinstance(crop, CropRegion):
+        vals = (crop.x, crop.y, crop.w, crop.h)
+    elif isinstance(crop, Mapping):
+        missing = [k for k in ("x", "y", "w", "h") if k not in crop]
+        if missing:
+            raise ValueError(f"crop precisa informar as chaves {missing} (esperado: x, y, w, h).")
+        vals = (crop["x"], crop["y"], crop["w"], crop["h"])
+    else:
+        raise ValueError("crop deve ser um dicionário com chaves inteiras x, y, w, h.")
+
+    parsed: list[int] = []
+    for name, raw in zip(("x", "y", "w", "h"), vals):
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise ValueError(f"crop.{name} deve ser um inteiro, recebido {raw!r}.")
+        parsed.append(raw)
+
+    x, y, w, h = parsed
+    if x < 0 or y < 0:
+        raise ValueError(f"crop x/y não podem ser negativos (recebido x={x}, y={y}).")
+    if w <= 0 or h <= 0:
+        raise ValueError(f"crop w/h devem ser > 0 (recebido w={w}, h={h}).")
+    return CropRegion(x=x, y=y, w=w, h=h)
+
+
+def apply_crop(img: Image.Image, crop: CropRegion | Mapping[str, Any] | None) -> tuple[Image.Image, CropRegion | None]:
+    """Aplica recorte validando os limites contra a resolução real da imagem."""
+    region = parse_crop(crop)
+    if region is None:
+        return img, None
+    img_w, img_h = img.size
+    if region.x + region.w > img_w or region.y + region.h > img_h:
+        raise ValueError(
+            f"crop ({region.x}, {region.y}, {region.w}x{region.h}) excede os limites "
+            f"da imagem ({img_w}x{img_h})."
+        )
+    return img.crop((region.x, region.y, region.x + region.w, region.y + region.h)), region
+
+
+@dataclass(frozen=True)
 class ProcessedImage:
     data: bytes
     base64_data: str
@@ -34,6 +90,7 @@ class ProcessedImage:
     output_format: str
     original_bytes: int
     output_bytes: int
+    crop: CropRegion | None = None
 
 
 def is_jxr(raw_bytes: bytes, source_format: ShotFormat | str = ShotFormat.UNKNOWN) -> bool:
@@ -44,7 +101,21 @@ def is_jxr(raw_bytes: bytes, source_format: ShotFormat | str = ShotFormat.UNKNOW
     return raw_bytes.startswith(JXR_MAGIC_PREFIX)
 
 
+def is_hevc(raw_bytes: bytes, source_format: ShotFormat | str = ShotFormat.UNKNOWN) -> bool:
+    if source_format == ShotFormat.HEVC:
+        return True
+    if isinstance(source_format, str) and source_format.lower().lstrip(".") in (
+        "hevc",
+        "h265",
+        "265",
+    ):
+        return True
+    return False
+
+
 def is_h264(raw_bytes: bytes, source_format: ShotFormat | str = ShotFormat.UNKNOWN) -> bool:
+    if is_hevc(raw_bytes, source_format):
+        return False
     if source_format == ShotFormat.H264:
         return True
     if isinstance(source_format, str) and source_format.lower().lstrip(".") in ("h264", "264"):
@@ -52,21 +123,25 @@ def is_h264(raw_bytes: bytes, source_format: ShotFormat | str = ShotFormat.UNKNO
     return raw_bytes.startswith(H264_START_CODE_4) or raw_bytes.startswith(H264_START_CODE_3)
 
 
-def _decode_h264_to_pil(raw_bytes: bytes) -> Image.Image:
+def _decode_video_keyframe_to_pil(raw_bytes: bytes, codec_name: str) -> Image.Image:
     try:
         import av  # type: ignore[import-not-found]
     except ImportError as exc:
         raise RuntimeError(
-            "Recebido frame H.264 do libSceAvcap2, mas o pacote 'av' (PyAV) não está instalado."
+            f"Recebido frame {codec_name.upper()} do libSceAvcap2, mas o pacote 'av' (PyAV) não está instalado."
         ) from exc
 
-    codec = av.CodecContext.create("h264", "r")
+    codec = av.CodecContext.create(codec_name, "r")
     frames = list(codec.decode(av.Packet(raw_bytes)))
     if not frames:
         frames = list(codec.decode(None))
     if not frames:
-        raise ValueError("Decodificador H.264 não produziu nenhum frame válido.")
+        raise ValueError(f"Decodificador {codec_name.upper()} não produziu nenhum frame válido.")
     return frames[-1].to_image().convert("RGB")
+
+
+def _decode_h264_to_pil(raw_bytes: bytes) -> Image.Image:
+    return _decode_video_keyframe_to_pil(raw_bytes, "h264")
 
 
 def _decode_jxr_to_pil(raw_bytes: bytes) -> Image.Image:
@@ -122,8 +197,9 @@ def process_screenshot(
     max_width: int = 1280,
     output_format: Literal["jpeg", "png"] = "jpeg",
     quality: int = 85,
+    crop: CropRegion | Mapping[str, Any] | None = None,
 ) -> ProcessedImage:
-    """Decodifica, redimensiona se width > max_width, converte e codifica em Base64."""
+    """Decodifica, recorta (opcional), redimensiona se width > max_width, converte e codifica em Base64."""
     if not raw_bytes:
         raise ValueError("Empty image buffer")
 
@@ -137,8 +213,13 @@ def process_screenshot(
     if max_width < 0:
         raise ValueError(f"max_width must be >= 0, got {max_width}")
 
-    if is_h264(raw_bytes, source_format):
-        img = _decode_h264_to_pil(raw_bytes)
+    crop_region = parse_crop(crop)
+
+    if is_hevc(raw_bytes, source_format):
+        img = _decode_video_keyframe_to_pil(raw_bytes, "hevc")
+        original_format = "hevc"
+    elif is_h264(raw_bytes, source_format):
+        img = _decode_video_keyframe_to_pil(raw_bytes, "h264")
         original_format = "h264"
     elif is_jxr(raw_bytes, source_format):
         img = _decode_jxr_to_pil(raw_bytes)
@@ -159,9 +240,13 @@ def process_screenshot(
 
     orig_w, orig_h = img.size
 
-    if max_width > 0 and orig_w > max_width:
-        scale = max_width / float(orig_w)
-        new_h = max(1, int(round(orig_h * scale)))
+    if crop_region is not None:
+        img, crop_region = apply_crop(img, crop_region)
+
+    cur_w, cur_h = img.size
+    if max_width > 0 and cur_w > max_width:
+        scale = max_width / float(cur_w)
+        new_h = max(1, int(round(cur_h * scale)))
         img = img.resize((max_width, new_h), Image.Resampling.LANCZOS)
 
     out_w, out_h = img.size
@@ -198,4 +283,5 @@ def process_screenshot(
         output_format=norm_output,
         original_bytes=len(raw_bytes),
         output_bytes=len(out_bytes),
+        crop=crop_region,
     )

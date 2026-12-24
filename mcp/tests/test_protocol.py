@@ -21,6 +21,7 @@ from PIL import Image
 from ps5_screenshot_mcp.client import (
     SHOT_HEADER_STRUCT,
     SHOT_MAGIC,
+    STREAM_FLAG_AUDIO,
     STREAM_FLAG_IDR,
     STREAM_FRAME_HEADER_STRUCT,
     PS5AuthError,
@@ -44,6 +45,7 @@ from ps5_screenshot_mcp.server import (
     ps5_screenshot_status,
     ps5_start_recording,
     ps5_stop_recording,
+    ps5_take_burst,
     ps5_take_screenshot,
     recording_manager,
 )
@@ -93,13 +95,14 @@ def _image_mime(block: ImageContent) -> str:
 
 @dataclass
 class MockPS5State:
-    version: str = "0.2.0"
+    version: str = "0.3.0"
     fw_info: str = "fw=13.60(0x13600007)"
     pin: str = "617333"
     bad_pins: int = 0
     locked: bool = False
     probe_details: str = (
-        "fw=13.60(0x13600007) backend=avcap2 photo_ok=1 ready=1 "
+        "fw=13.60(0x13600007) backend=avcap2 fw_profile=fw_1340_plus record_size=0x2e8 "
+        "mode_off=0x2a8 quiet=0 photo_ok=1 ready=1 "
         "mod_ipmi=0x21 mod_avcap=0x22 mod_ra=0x23 ra_offs=0xdb0,0xee0,0x10b0,0x11f0"
     )
     capture_status: int = ShotStatus.OK
@@ -225,10 +228,11 @@ class MockPS5Server:
                         writer.write(self._pack_shot(st, ShotFormat.UNKNOWN, "", b""))
                         await writer.drain()
                         break
-                    arg_str = cmd[6:].strip()
+                    parts = cmd[6:].strip().split()
                     max_sec = 30
-                    if arg_str:
-                        if not arg_str.isdigit():
+                    with_audio = False
+                    if len(parts) >= 1:
+                        if not parts[0].isdigit():
                             writer.write(
                                 self._pack_shot(
                                     ShotStatus.INVALID_ARG, ShotFormat.UNKNOWN, "", b""
@@ -236,7 +240,7 @@ class MockPS5Server:
                             )
                             await writer.drain()
                             break
-                        max_sec = int(arg_str)
+                        max_sec = int(parts[0])
                         if not (1 <= max_sec <= 120):
                             writer.write(
                                 self._pack_shot(
@@ -245,6 +249,8 @@ class MockPS5Server:
                             )
                             await writer.drain()
                             break
+                    if len(parts) >= 4:
+                        with_audio = parts[3] == "1"
                     if self.state.stream_status != ShotStatus.OK:
                         writer.write(
                             self._pack_shot(
@@ -253,7 +259,60 @@ class MockPS5Server:
                         )
                         await writer.drain()
                         break
-                    await self._serve_stream(reader, writer, max_sec)
+                    await self._serve_stream(reader, writer, max_sec, with_audio=with_audio)
+                    break
+                elif cmd.startswith("BURST"):
+                    if not authed:
+                        st = ShotStatus.RATE_LIMIT if self.state.locked else ShotStatus.AUTH
+                        writer.write(self._pack_shot(st, ShotFormat.UNKNOWN, "", b""))
+                        await writer.drain()
+                        break
+                    parts = cmd[5:].strip().split()
+                    dur_ms = 1500
+                    with_audio = False
+                    if len(parts) > 5:
+                        writer.write(
+                            self._pack_shot(ShotStatus.INVALID_ARG, ShotFormat.UNKNOWN, "", b"")
+                        )
+                        await writer.drain()
+                        break
+                    if len(parts) >= 1:
+                        if not parts[0].isdigit() or not (200 <= int(parts[0]) <= 5000):
+                            writer.write(
+                                self._pack_shot(
+                                    ShotStatus.INVALID_ARG, ShotFormat.UNKNOWN, "", b""
+                                )
+                            )
+                            await writer.drain()
+                            break
+                        dur_ms = int(parts[0])
+                    if len(parts) >= 2:
+                        if not parts[1].isdigit() or not (1 <= int(parts[1]) <= 30):
+                            writer.write(
+                                self._pack_shot(
+                                    ShotStatus.INVALID_ARG, ShotFormat.UNKNOWN, "", b""
+                                )
+                            )
+                            await writer.drain()
+                            break
+                    if len(parts) >= 5:
+                        with_audio = parts[4] == "1"
+                    if self.state.stream_status != ShotStatus.OK:
+                        writer.write(
+                            self._pack_shot(
+                                self.state.stream_status, ShotFormat.UNKNOWN, "", b""
+                            )
+                        )
+                        await writer.drain()
+                        break
+                    await self._serve_stream(
+                        reader,
+                        writer,
+                        max_sec=max(1, (dur_ms + 999) // 1000),
+                        filename="avcap2_burst.h264",
+                        duration_s_override=dur_ms / 1000.0,
+                        with_audio=with_audio,
+                    )
                     break
                 elif cmd == "LATEST":
                     if not authed:
@@ -292,9 +351,13 @@ class MockPS5Server:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         max_sec: int,
+        *,
+        filename: str = "avcap2_stream.h264",
+        duration_s_override: float | None = None,
+        with_audio: bool = False,
     ) -> None:
         magic = 0xDEADBEEF if self.state.bad_magic else SHOT_MAGIC
-        fname = b"avcap2_stream.h264"
+        fname = filename.encode("utf-8")
         writer.write(
             SHOT_HEADER_STRUCT.pack(magic, ShotStatus.OK, int(ShotFormat.H264), len(fname), 0)
             + fname
@@ -302,10 +365,12 @@ class MockPS5Server:
         await writer.drain()
 
         samples = _sample_h264_stream_frames()
+        # 1024 stereo float32 silence frames = 8192 bytes (Avcap2 encoder=0 packet size)
+        pcm_packet = b"\x00" * 8192
         watchdog_s = (
             self.state.stream_watchdog_override_s
             if self.state.stream_watchdog_override_s is not None
-            else float(max_sec)
+            else (duration_s_override if duration_s_override is not None else float(max_sec))
         )
         t0 = time.monotonic()
         idx = 0
@@ -341,6 +406,11 @@ class MockPS5Server:
                     STREAM_FRAME_HEADER_STRUCT.pack(pts_us, flags, len(frame_bytes))
                     + frame_bytes
                 )
+                if with_audio:
+                    writer.write(
+                        STREAM_FRAME_HEADER_STRUCT.pack(pts_us, STREAM_FLAG_AUDIO, len(pcm_packet))
+                        + pcm_packet
+                    )
                 await writer.drain()
                 self.state.stream_frames_sent += 1
                 idx += 1
@@ -394,7 +464,7 @@ async def test_client_ping_probe_without_pin_and_shutdown_with_pin(mock_ps5: Moc
     open_client = PS5ShotClient("127.0.0.1", mock_ps5.shot_port, mock_ps5.elfldr_port)
 
     ping = await open_client.ping()
-    assert ping.version == "0.2.0"
+    assert ping.version == "0.3.0"
     assert ping.fw_info == "fw=13.60(0x13600007)"
 
     probe = await open_client.probe()
@@ -541,6 +611,7 @@ async def test_fastmcp_registered_tools_dispatch(configured_env: MockPS5Server) 
     assert {
         "ps5_take_screenshot",
         "ps5_get_latest_screenshot",
+        "ps5_take_burst",
         "ps5_screenshot_status",
         "ps5_deploy_payload",
         "ps5_start_recording",
@@ -703,3 +774,199 @@ async def test_recording_finished_by_watchdog(configured_env: MockPS5Server) -> 
     meta = json.loads([b for b in blocks if isinstance(b, TextContent)][0].text)
     assert meta["finished_by_watchdog"] is True
     assert json.loads(await ps5_recording_status())["state"] == "idle"
+
+
+async def test_screenshot_and_latest_with_crop(configured_env: MockPS5Server) -> None:
+    blocks = await ps5_take_screenshot(
+        max_width=1280,
+        output_format="png",
+        crop={"x": 100, "y": 50, "w": 320, "h": 180},
+    )
+    img_block, txt_block = blocks
+    assert isinstance(img_block, ImageContent)
+    assert isinstance(txt_block, TextContent)
+    meta = json.loads(txt_block.text)
+    assert meta["original_resolution"] == "1920x1080"
+    assert meta["output_resolution"] == "320x180"
+    assert meta["crop"] == {"x": 100, "y": 50, "w": 320, "h": 180}
+
+    latest_blocks = await ps5_get_latest_screenshot(
+        max_width=1280,
+        output_format="png",
+        crop={"x": 0, "y": 0, "w": 400, "h": 200},
+    )
+    latest_meta = json.loads(latest_blocks[1].text)
+    assert latest_meta["output_resolution"] == "400x200"
+    assert latest_meta["crop"] == {"x": 0, "y": 0, "w": 400, "h": 200}
+
+    with pytest.raises(ToolError, match="excede os limites"):
+        await ps5_take_screenshot(crop={"x": 1800, "y": 0, "w": 300, "h": 100})
+
+
+async def test_take_burst_grid_frames_crop_and_recording_guard(
+    configured_env: MockPS5Server, tmp_path: Path
+) -> None:
+    # 1. Burst em modo grid salvando a imagem JPEG localmente + crop
+    grid_file = tmp_path / "burst_grid.jpg"
+    blocks = await ps5_take_burst(
+        duration_ms=250,
+        max_frames=4,
+        return_mode="grid",
+        max_width=640,
+        crop={"x": 10, "y": 10, "w": 200, "h": 120},
+        save_local_path=str(grid_file),
+    )
+    img_blocks = [b for b in blocks if isinstance(b, ImageContent)]
+    txt_blocks = [b for b in blocks if isinstance(b, TextContent)]
+    assert len(img_blocks) == 1
+    assert len(txt_blocks) == 1
+    meta = json.loads(txt_blocks[0].text)
+    assert meta["return_mode"] == "grid"
+    assert meta["requested_duration_ms"] == 250
+    assert meta["crop"] == {"x": 10, "y": 10, "w": 200, "h": 120}
+    assert meta["saved_local_path"] == str(grid_file.resolve())
+    assert grid_file.is_file()
+    assert Path(meta["video_path"]).is_file()
+    assert "BURST 250 4" in configured_env.state.commands_received
+    assert configured_env.state.stream_eos_sent is True
+
+    # 2. Burst em modo frames salvando o MP4
+    mp4_file = tmp_path / "burst.mp4"
+    blocks_f = await ps5_take_burst(
+        duration_ms=250,
+        max_frames=3,
+        return_mode="frames",
+        max_width=320,
+        save_local_path=str(mp4_file),
+    )
+    assert any(isinstance(b, ImageContent) for b in blocks_f)
+    assert mp4_file.is_file()
+    assert probe_video(mp4_file).frame_count >= 1
+
+    # 3. Bloqueado enquanto há gravação assíncrona ativa
+    await ps5_start_recording(max_duration_sec=10)
+    try:
+        with pytest.raises(ToolError, match="gravação ativa"):
+            await ps5_take_burst(duration_ms=250)
+    finally:
+        await ps5_cancel_recording()
+
+
+async def test_resolution_switching_and_audio_muxing(configured_env: MockPS5Server) -> None:
+    # 1. Screenshot com resolução explícita envia CAPTURE estendido
+    await ps5_take_screenshot(resolution="4k", codec="h264")
+    assert "CAPTURE 1 5000 4k h264" in configured_env.state.commands_received
+
+    # 2. Gravação com resolução 720p + áudio gera MP4 com trilha de áudio AAC
+    started = json.loads(
+        await ps5_start_recording(
+            max_duration_sec=10,
+            resolution="720p",
+            codec="h264",
+            audio=True,
+        )
+    )
+    assert started["resolution"] == "720p"
+    assert started["audio"] is True
+    await asyncio.sleep(0.25)
+
+    blocks = await ps5_stop_recording(return_mode="grid", max_frames=2)
+    meta = json.loads([b for b in blocks if isinstance(b, TextContent)][0].text)
+    assert meta["has_audio"] is True
+    assert meta["audio_packets_received"] >= 1
+    assert "STREAM 10 720p h264 1" in configured_env.state.commands_received
+    assert probe_video(meta["video_path"]).has_audio is True
+
+    # 3. Burst com áudio gera MP4 com trilha de áudio
+    burst_blocks = await ps5_take_burst(
+        duration_ms=250,
+        max_frames=2,
+        resolution="1440p",
+        codec="h264",
+        audio=True,
+    )
+    burst_meta = json.loads([b for b in burst_blocks if isinstance(b, TextContent)][0].text)
+    assert burst_meta["has_audio"] is True
+    assert "BURST 250 2 1440p h264 1" in configured_env.state.commands_received
+
+
+async def test_multi_console_optional_and_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    srv_a = MockPS5Server(MockPS5State(fw_info="fw=4.03(0x04030000)", pin="111111"))
+    srv_b = MockPS5Server(MockPS5State(fw_info="fw=13.60(0x13600007)", pin="222222"))
+    await srv_a.start()
+    await srv_b.start()
+    try:
+        # 1. Modo clássico (multi-console DESATIVADO): target explícito deve falhar
+        monkeypatch.delenv("PS5_TARGETS", raising=False)
+        monkeypatch.delenv("PS5_TARGETS_FILE", raising=False)
+        monkeypatch.delenv("PS5_DEFAULT_TARGET", raising=False)
+        monkeypatch.setenv("PS5_HOST", "127.0.0.1")
+        monkeypatch.setenv("PS5_SHOT_PIN", "111111")
+        monkeypatch.setenv("PS5_SHOT_PORT", str(srv_a.shot_port))
+        monkeypatch.setenv("PS5_CLIPS_DIR", str(tmp_path / "clips_classic"))
+
+        classic_status = json.loads(await ps5_screenshot_status())
+        assert classic_status["firmware"] == "fw=4.03(0x04030000)"
+        assert "target" not in classic_status
+        assert "available_targets" not in classic_status
+
+        with pytest.raises(ToolError, match="Modo multi-console não está ativado"):
+            await ps5_screenshot_status(target="ps5-403")
+
+        # 2. Modo multi-console ATIVADO via PS5_TARGETS_FILE
+        targets_file = tmp_path / "targets.json"
+        targets_file.write_text(
+            json.dumps(
+                {
+                    "default": "ps5-1360",
+                    "targets": {
+                        "ps5-403": {
+                            "host": "127.0.0.1",
+                            "pin": "111111",
+                            "shot_port": srv_a.shot_port,
+                            "elfldr_port": srv_a.elfldr_port,
+                        },
+                        "ps5-1360": {
+                            "host": "127.0.0.1",
+                            "pin": "222222",
+                            "shot_port": srv_b.shot_port,
+                            "elfldr_port": srv_b.elfldr_port,
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.delenv("PS5_HOST", raising=False)
+        monkeypatch.delenv("PS5_SHOT_PIN", raising=False)
+        monkeypatch.setenv("PS5_TARGETS_FILE", str(targets_file))
+        monkeypatch.setenv("PS5_CLIPS_DIR", str(tmp_path / "clips_multi"))
+
+        # Sem target usa o padrão configurado ("ps5-1360")
+        st_default = json.loads(await ps5_screenshot_status())
+        assert st_default["target"] == "ps5-1360"
+        assert st_default["firmware"] == "fw=13.60(0x13600007)"
+        assert st_default["available_targets"] == ["ps5-1360", "ps5-403"]
+
+        # Com target explícito consulta o outro console
+        st_403 = json.loads(await ps5_screenshot_status(target="ps5-403"))
+        assert st_403["target"] == "ps5-403"
+        assert st_403["firmware"] == "fw=4.03(0x04030000)"
+
+        # Gravar no ps5-403 NÃO bloqueia screenshot no ps5-1360
+        await ps5_start_recording(max_duration_sec=10, target="ps5-403")
+        try:
+            blocks = await ps5_take_screenshot(target="ps5-1360")
+            meta = json.loads(blocks[1].text)
+            assert meta["target"] == "ps5-1360"
+
+            with pytest.raises(ToolError, match="gravação ativa"):
+                await ps5_take_screenshot(target="ps5-403")
+        finally:
+            await ps5_cancel_recording(target="ps5-403")
+    finally:
+        await recording_manager.shutdown()
+        await srv_a.stop()
+        await srv_b.stop()

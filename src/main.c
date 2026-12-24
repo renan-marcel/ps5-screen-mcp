@@ -117,70 +117,109 @@ read_command_line(int fd, char *buf, size_t max_len) {
 
 static void
 handle_capture_cmd(int client_fd, const char *args) {
-    int cleanup = 1;
-    unsigned int timeout_ms = DEFAULT_TIMEOUT_MS;
-    uint8_t *h264_buf = NULL;
-    size_t h264_len = 0;
+    ShotCaptureArgs req;
+    uint8_t *video_buf = NULL;
+    size_t video_len = 0;
     char detail[256];
+    char fname[64];
     uint32_t rc;
 
-    if (args && *args != '\0') {
-        int parsed = sscanf(args, "%d %u", &cleanup, &timeout_ms);
-        if (parsed < 1 || (cleanup != 0 && cleanup != 1)) {
-            (void)photo_watcher_send_error(client_fd, SHOT_ERR_INVALID_ARG);
-            return;
-        }
-        if (parsed < 2 || timeout_ms == 0) {
-            timeout_ms = DEFAULT_TIMEOUT_MS;
-        }
-        if (timeout_ms > MAX_TIMEOUT_MS) {
-            timeout_ms = MAX_TIMEOUT_MS;
-        }
-    }
-
-    (void)cleanup;
-
-    detail[0] = '\0';
-    rc = capture_backend_capture_h264(timeout_ms, &h264_buf, &h264_len, detail, sizeof(detail));
-    if (rc != SHOT_STATUS_OK || !h264_buf || h264_len == 0) {
-        klog_printf("[ps5-shotd] CAPTURE avcap2 error=0x%08x (%s)\n", rc, detail);
-        free(h264_buf);
-        (void)photo_watcher_send_error(client_fd, rc ? rc : SHOT_ERR_INTERNAL);
-        return;
-    }
-
-    (void)photo_watcher_stream_buffer(
-        client_fd, SHOT_FMT_H264, "avcap2_1080p.h264", h264_buf, h264_len);
-    free(h264_buf);
-}
-
-static void
-handle_stream_cmd(int client_fd, const char *args) {
-    uint32_t max_sec = PS5_STREAM_DEFAULT_SEC;
-    bool header_sent = false;
-    char detail[256];
-    uint32_t rc;
-
-    if (!shot_parse_stream_max_sec(args, &max_sec)) {
+    if (!shot_parse_capture_args(args, &req)) {
         (void)photo_watcher_send_error(client_fd, SHOT_ERR_INVALID_ARG);
         return;
     }
 
-    /* Keep send timeout tight during streaming so a dead peer never holds resource 180 long. */
+    (void)req.cleanup;
+
+    detail[0] = '\0';
+    rc = capture_backend_capture_video(
+        req.timeout_ms, req.resolution, req.codec, &video_buf, &video_len, detail, sizeof(detail));
+    if (rc != SHOT_STATUS_OK || !video_buf || video_len == 0) {
+        klog_printf("[ps5-shotd] CAPTURE avcap2 error=0x%08x (%s)\n", rc, detail);
+        free(video_buf);
+        (void)photo_watcher_send_error(client_fd, rc ? rc : SHOT_ERR_INTERNAL);
+        return;
+    }
+
+    ShotFormat fmt = (req.codec == AVCAP_CODEC_HEVC) ? SHOT_FMT_HEVC : SHOT_FMT_H264;
+    snprintf(fname,
+             sizeof(fname),
+             "avcap2_%s.%s",
+             shot_resolution_name(req.resolution),
+             shot_codec_name(req.codec));
+    (void)photo_watcher_stream_buffer(client_fd, fmt, fname, video_buf, video_len);
+    free(video_buf);
+}
+
+static void
+handle_stream_cmd(int client_fd, const char *args) {
+    ShotStreamArgs req;
+    bool header_sent = false;
+    char detail[256];
+    uint32_t rc;
+
+    if (!shot_parse_stream_args(args, &req)) {
+        (void)photo_watcher_send_error(client_fd, SHOT_ERR_INVALID_ARG);
+        return;
+    }
+
+    /* Keep send timeout tight during streaming so a dead peer never holds resource 180/182 long. */
     struct timeval tv;
     tv.tv_sec = 5;
     tv.tv_usec = 0;
     (void)setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     detail[0] = '\0';
-    rc = capture_backend_stream_h264(
-        client_fd, max_sec, &g_running, &header_sent, detail, sizeof(detail));
+    rc = capture_backend_stream_video(client_fd,
+                                      req.max_sec,
+                                      req.resolution,
+                                      req.codec,
+                                      req.audio,
+                                      &g_running,
+                                      &header_sent,
+                                      detail,
+                                      sizeof(detail));
     if (rc != SHOT_STATUS_OK && !header_sent) {
         klog_printf("[ps5-shotd] STREAM error=0x%08x (%s)\n", rc, detail);
         (void)photo_watcher_send_error(client_fd, rc ? rc : SHOT_ERR_INTERNAL);
         return;
     }
     klog_printf("[ps5-shotd] STREAM finished (%s)\n", detail);
+}
+
+static void
+handle_burst_cmd(int client_fd, const char *args) {
+    ShotBurstArgs req;
+    bool header_sent = false;
+    char detail[256];
+    uint32_t rc;
+
+    if (!shot_parse_burst_args_ex(args, &req)) {
+        (void)photo_watcher_send_error(client_fd, SHOT_ERR_INVALID_ARG);
+        return;
+    }
+
+    struct timeval tv;
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    (void)setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    detail[0] = '\0';
+    rc = capture_backend_burst_video(client_fd,
+                                     req.duration_ms,
+                                     req.resolution,
+                                     req.codec,
+                                     req.audio,
+                                     &g_running,
+                                     &header_sent,
+                                     detail,
+                                     sizeof(detail));
+    if (rc != SHOT_STATUS_OK && !header_sent) {
+        klog_printf("[ps5-shotd] BURST error=0x%08x (%s)\n", rc, detail);
+        (void)photo_watcher_send_error(client_fd, rc ? rc : SHOT_ERR_INTERNAL);
+        return;
+    }
+    klog_printf("[ps5-shotd] BURST finished (%s)\n", detail);
 }
 
 static void
@@ -274,6 +313,15 @@ serve_client(int client_fd) {
             const char *args = (line[6] == ' ') ? (line + 7) : "";
             handle_stream_cmd(client_fd, args);
             break;
+        } else if (strncmp(line, "BURST", 5) == 0 && (line[5] == '\0' || line[5] == ' ')) {
+            if (!authed) {
+                uint32_t st = pin_is_locked(now_mono_ms()) ? SHOT_ERR_RATE_LIMIT : SHOT_ERR_AUTH;
+                (void)photo_watcher_send_error(client_fd, st);
+                break;
+            }
+            const char *args = (line[5] == ' ') ? (line + 6) : "";
+            handle_burst_cmd(client_fd, args);
+            break;
         } else if (strcmp(line, "LATEST") == 0) {
             if (!authed) {
                 uint32_t st = pin_is_locked(now_mono_ms()) ? SHOT_ERR_RATE_LIMIT : SHOT_ERR_AUTH;
@@ -350,14 +398,11 @@ listen_retry(uint16_t port, int tries) {
 int
 main(int argc, char **argv) {
     uint16_t port = PS5_SHOTD_DEFAULT_PORT;
+    bool quiet_cli = false;
+    bool quiet_mode = false;
     int listen_fd;
 
-    if (argc >= 2) {
-        long parsed = strtol(argv[1], NULL, 10);
-        if (parsed > 0 && parsed <= 65535) {
-            port = (uint16_t)parsed;
-        }
-    }
+    shot_parse_cli_args(argc, argv, &port, &quiet_cli);
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, handle_signal);
@@ -370,6 +415,9 @@ main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
+    quiet_mode = quiet_cli || shot_has_quiet_marker(PS5_SHOTD_DATA_DIR);
+    capture_backend_set_quiet(quiet_mode);
+
     capture_backend_init();
 
     listen_fd = listen_retry(port, 10);
@@ -381,19 +429,22 @@ main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    char ip[32];
-    char note[160];
-    snprintf(note,
-             sizeof(note),
-             "ps5-shotd " PS5_SHOTD_VERSION "\n%s:%u\nPIN: %s",
-             local_ip(ip, sizeof(ip)) ? ip : "IP-DO-PS5",
-             (unsigned int)port,
-             pin_value());
-    capture_backend_notify(note);
+    if (!quiet_mode) {
+        char ip[32];
+        char note[160];
+        snprintf(note,
+                 sizeof(note),
+                 "ps5-shotd " PS5_SHOTD_VERSION "\n%s:%u\nPIN: %s",
+                 local_ip(ip, sizeof(ip)) ? ip : "IP-DO-PS5",
+                 (unsigned int)port,
+                 pin_value());
+        capture_backend_notify(note);
+    }
 
-    klog_printf("[ps5-shotd] v%s listening on TCP port %u (PIN active)\n",
+    klog_printf("[ps5-shotd] v%s listening on TCP port %u (PIN active, quiet=%d)\n",
                 PS5_SHOTD_VERSION,
-                (unsigned int)port);
+                (unsigned int)port,
+                quiet_mode ? 1 : 0);
 
     while (g_running) {
         struct sockaddr_in peer;

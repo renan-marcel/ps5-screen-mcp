@@ -70,7 +70,7 @@ rodam na nuvem e não alcançam o PS5.
 Instale o [uv](https://docs.astral.sh/uv/getting-started/installation/), que também cuida do Python, e rode:
 
 ```shell
-uv tool install https://github.com/renan-marcel/ps5-screen-mcp/releases/download/v0.2.0/ps5_screenshot_mcp-0.2.0-py3-none-any.whl
+uv tool install https://github.com/renan-marcel/ps5-screen-mcp/releases/download/v0.3.0/ps5_screenshot_mcp-0.3.0-py3-none-any.whl
 uv tool update-shell
 ```
 
@@ -206,10 +206,30 @@ Qualquer cliente que aceite servidores MCP locais (stdio) funciona com estes dad
 | `PS5_ELFLDR_PORT` | Opcional; padrão `9021` |
 | `PS5_PAYLOAD_PATH` | Opcional; caminho local para `ps5-shotd.elf` |
 | `PS5_CLIPS_DIR` | Opcional; pasta local para clipes `.mp4` (padrão: `<tempdir>/ps5-screen-mcp-clips`) |
+| `PS5_TARGETS` / `PS5_TARGETS_FILE` | Opcional (modo multi-console); JSON ou arquivo com múltiplos PS5s nomeados. Quando ausente, mantém 100% do modo clássico via `PS5_HOST` + `PS5_SHOT_PIN` |
+| `PS5_DEFAULT_TARGET` | Opcional (apenas no modo multi-console); nome do console padrão quando `target` é omitido |
+
+#### Múltiplos consoles (opcional)
+
+Se você não definir `PS5_TARGETS` nem `PS5_TARGETS_FILE`, o servidor continua usando apenas `PS5_HOST` e `PS5_SHOT_PIN`
+exatamente como antes. Para alternar entre dois ou mais PS5s usando o parâmetro opcional `target` nas ferramentas MCP,
+crie um arquivo JSON (ex.: `ps5-targets.json`) e aponte `PS5_TARGETS_FILE`:
+
+```json
+{
+  "default": "ps5-1360",
+  "targets": {
+    "ps5-403": { "host": "IP_PS5_403", "pin": "PIN_403" },
+    "ps5-1360": { "host": "IP_PS5_1360", "pin": "PIN_1360" }
+  }
+}
+```
 
 ### O que pedir
 
 - "Tire um print do PS5 agora e me diga o que aparece na tela."
+- "Dê zoom no contador de FPS no canto superior direito usando `crop={x:1600, y:20, w:300, h:100}`."
+- "Capture uma rajada rápida (`ps5_take_burst`) de 1.5s em grade para verificar se há flicker na animação."
 - "Capture a tela em 1920x1080 e salve em `evidencias/teste.jpg`."
 - "Grave um clipe de 5 segundos do jogo e me mostre os frames em grade para ver se há flicker."
 - "Comece a gravar a tela do PS5 enquanto eu reproduzo o bug, depois pare e inspecione entre 2.0s e 3.5s."
@@ -218,16 +238,17 @@ Qualquer cliente que aceite servidores MCP locais (stdio) funciona com estes dad
 
 | Ferramenta | O que faz | Precisa de PIN |
 |---|---|---|
-| `ps5_screenshot_status` | Consulta `PING` (versão, firmware, estado da gravação) e opcionalmente `PROBE` (Avcap2 / ResourceArbitrator) | Não |
-| `ps5_take_screenshot` | Captura 1 keyframe H.264 1080p ao vivo via `libSceAvcap2`, decodifica/redimensiona e retorna `ImageContent` + metadados | Sim |
-| `ps5_get_latest_screenshot` | Retorna a captura mais recente já existente em `/user/av_contents/photo/` (PNG, JPG ou JXR) | Sim |
+| `ps5_screenshot_status` | Consulta `PING` (versão, firmware, estado da gravação) e opcionalmente `PROBE` (perfil FW, `record_size`, `quiet`, Avcap2 / ResourceArbitrator) | Não |
+| `ps5_take_screenshot` | Captura 1 keyframe H.264 1080p ao vivo via `libSceAvcap2`, com `crop` opcional (`{x,y,w,h}`), decodifica/redimensiona e retorna `ImageContent` + metadados | Sim |
+| `ps5_take_burst` | Captura em rajada curta (`200..5000 ms`) via `BURST`, libera o recurso `180` na hora e devolve grade (`grid`) ou `frames` com timestamps `MM:SS.ss` e `crop` opcional | Sim |
+| `ps5_get_latest_screenshot` | Retorna a captura mais recente já existente em `/user/av_contents/photo/` (PNG, JPG ou JXR), com `crop` opcional | Sim |
 | `ps5_deploy_payload` | Envia `ps5-shotd.elf` ao `elfldr` (`:9021`) e confirma o boot com `PING` | Não |
 | `ps5_start_recording` | Inicia gravação assíncrona em background (`1..120s`, 1080p H.264 -> `.mp4` local) e retorna imediatamente | Sim |
-| `ps5_stop_recording` | Para a gravação ativa, libera o recurso `180`, finaliza o `.mp4` e devolve grade (`grid`), `frames` ou só metadados (`none`) | Sim |
+| `ps5_stop_recording` | Para a gravação ativa, libera o recurso `180`, finaliza o `.mp4` e devolve grade (`grid`), `frames` ou só metadados (`none`), com `crop` opcional | Sim |
 | `ps5_cancel_recording` | Interrompe a gravação ativa, libera o recurso `180` e apaga os arquivos temporários | Sim |
 | `ps5_recording_status` | Consulta estado (`idle`, `recording`, `stopping`, `finished_by_watchdog`), tempo decorrido e contagem de frames | Não |
-| `ps5_record_clip` | Atalho atômico: grava um clipe de `duration_sec` segundos e devolve os frames ou grade com timestamps `MM:SS.ss` | Sim |
-| `ps5_inspect_clip_range` | Extrai frames de um intervalo `[start_sec, end_sec]` de um `.mp4` local sem precisar conectar ao PS5 | Não |
+| `ps5_record_clip` | Atalho atômico: grava um clipe de `duration_sec` segundos e devolve os frames ou grade com timestamps `MM:SS.ss` e `crop` opcional | Sim |
+| `ps5_inspect_clip_range` | Extrai frames de um intervalo `[start_sec, end_sec]` de um `.mp4` local (com `crop` opcional) sem precisar conectar ao PS5 | Não |
 
 ### Problemas comuns
 
@@ -251,16 +272,23 @@ exigem `AUTH <PIN>\n` antes na mesma conexão TCP.
 | `PING\n` | `OK <versão> <fw>\n` | Healthcheck do daemon (sem PIN) |
 | `PROBE\n` | `OK <detalhes>\n` | Diagnóstico de módulos `libSceAvcap2` / `libSceResourceArbitrator` (sem PIN) |
 | `AUTH <pin>\n` | `OK AUTH\n` / `ERR 401 BAD_PIN\n` / `ERR 429 LOCKED\n` | Autentica a conexão TCP (5 erros bloqueiam por 30 s) |
-| `CAPTURE <cleanup:0\|1> <timeout_ms>\n` | `ShotHeader` (24 B) + `filename` + `data` (H.264) | Captura 1 keyframe H.264 1080p ao vivo e libera o encoder |
-| `STREAM [max_sec]\n` | `ShotHeader` (`data_len=0`) + `filename` + frames `StreamFrameHeader` (16 B) + H.264 | Transmite frames H.264 ao vivo até `STOP\n`, desconexão ou watchdog (`1..120s`, padrão `30s`) |
-| `STOP\n` *(durante `STREAM`)* | `StreamFrameHeader` sentinela (`data_len=0`) | Encerra o stream limpo e libera imediatamente o recurso `180` |
+| `CAPTURE <cleanup:0\|1> <timeout_ms> [res] [codec]\n` | `ShotHeader` (24 B) + `filename` + `data` (H.264/HEVC) | Captura 1 keyframe (`720p`/`1080p` no rec. `180`; `1440p`/`4k` no rec. `182`; `h264`/`hevc`) e libera o encoder |
+| `BURST [duration_ms [max_frames [res [codec [audio:0\|1]]]]]\n` | `ShotHeader` (`data_len=0`) + `avcap2_burst.*` + `StreamFrameHeader` + EOS | Captura em rajada curta (`200..5000 ms`, áudio PCM opcional) e libera o recurso `180`/`182` ao encerrar |
+| `STREAM [max_sec [res [codec [audio:0\|1]]]]\n` | `ShotHeader` (`data_len=0`) + `avcap2_stream.*` + frames `StreamFrameHeader` (16 B) | Transmite vídeo H.264/HEVC + áudio PCM opcional (`STREAM_FLAG_AUDIO`) até `STOP\n`, desconexão ou watchdog (`1..120s`) |
+| `STOP\n` *(durante `STREAM`/`BURST`)* | `StreamFrameHeader` sentinela (`data_len=0`) | Encerra o stream limpo e libera imediatamente o recurso `180`/`182` |
 | `LATEST\n` | `ShotHeader` (24 B) + `filename` + `data` | Envia o último arquivo de `/user/av_contents/photo/` |
 | `SHUTDOWN\n` | `OK BYE\n` | Encerra o daemon de forma limpa |
 
+### Modo silencioso (sem toast na TV)
+
+Para suprimir a notificação de inicialização na TV ao abrir ou recarregar o `ps5-shotd.elf`, inicie o payload com
+`--quiet` (ou `-q`) **ou** crie o arquivo marcador vazio `/data/ps5-screen-mcp/quiet` no PS5. O PIN continua salvo em
+`/data/ps5-screen-mcp/pin.txt` e o comando `PROBE` informa `quiet=1`.
+
 Cabeçalho binário `ShotHeader` (Little-Endian, packed, 24 bytes): `magic = 0x50533553 ("PS5S")`, `status`,
-`format` (`1=PNG`, `2=JPG`, `3=JXR`, `4=H264`), `filename_len` (`uint32`), `data_len` (`uint64`; `0` no modo `STREAM`).
-No modo `STREAM`, cada frame é precedido por `StreamFrameHeader` (Little-Endian, packed, 16 bytes): `pts_us` (`uint64`),
-`flags` (`uint32`, bit 0 = IDR) e `data_len` (`uint32`; `0` = EOS limpo).
+`format` (`1=PNG`, `2=JPG`, `3=JXR`, `4=H264`, `5=HEVC`), `filename_len` (`uint32`), `data_len` (`uint64`; `0` em `STREAM`/`BURST`).
+Em `STREAM`/`BURST`, cada pacote é precedido por `StreamFrameHeader` (Little-Endian, packed, 16 bytes): `pts_us` (`uint64`),
+`flags` (`uint32`: bit 0 = IDR, bit 1 = áudio PCM float32 stereo 48 kHz) e `data_len` (`uint32`; `0` = EOS limpo).
 
 ## Limites
 
@@ -282,7 +310,7 @@ Precisa do Docker Desktop e de uma cópia do [ps5debug-NG](https://github.com/Ph
 ```
 
 No GitHub, a Action **Build** faz o mesmo a cada push na `main` e em pull requests. Para publicar uma release, ajuste a
-versão em `src/protocol.h` e em `mcp/pyproject.toml`, atualize o endereço do `.whl` neste arquivo e envie a tag igual (`v0.2.0`).
+versão em `src/protocol.h` e em `mcp/pyproject.toml`, atualize o endereço do `.whl` neste arquivo e envie a tag igual (`v0.3.0`).
 
 ## Código
 
