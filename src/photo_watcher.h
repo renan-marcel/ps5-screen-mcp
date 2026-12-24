@@ -48,6 +48,7 @@ uint32_t photo_watcher_wait_new(const char *root_dir,
                                 const PhotoSnapshot *baseline,
                                 uint32_t timeout_ms,
                                 PhotoEntry *out);
+int photo_watcher_send_all(int fd, const void *buf, size_t len);
 int photo_watcher_send_error(int client_fd, uint32_t status);
 int photo_watcher_stream_buffer(int client_fd,
                                 ShotFormat format,

@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import os
 import struct
+import tempfile
 import time
 from dataclasses import dataclass
 from enum import IntEnum
@@ -15,8 +16,15 @@ SHOT_MAGIC = 0x50533553  # Little-endian "PS5S"
 SHOT_HEADER_STRUCT = struct.Struct("<IIIIQ")
 SHOT_HEADER_SIZE = SHOT_HEADER_STRUCT.size  # 24 bytes
 
+STREAM_FRAME_HEADER_STRUCT = struct.Struct("<QII")
+STREAM_FRAME_HEADER_SIZE = STREAM_FRAME_HEADER_STRUCT.size  # 16 bytes
+STREAM_FLAG_IDR = 0x00000001
+PS5_STREAM_DEFAULT_SEC = 30
+PS5_STREAM_MAX_SEC = 120
+
 MAX_FILENAME_LEN = 4096
 MAX_IMAGE_BYTES = 128 * 1024 * 1024  # 128 MiB safety ceiling
+MAX_STREAM_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB per H.264 access unit
 
 DEFAULT_SHOT_PORT = 9095
 DEFAULT_ELFLDR_PORT = 9021
@@ -130,6 +138,7 @@ class PS5Config:
     shot_port: int = DEFAULT_SHOT_PORT
     elfldr_port: int = DEFAULT_ELFLDR_PORT
     payload_path: Path | None = None
+    clips_dir: Path = Path(tempfile.gettempdir()) / "ps5-screen-mcp-clips"
 
     @classmethod
     def from_env(cls) -> "PS5Config":
@@ -143,12 +152,19 @@ class PS5Config:
         elfldr_port = int(os.environ.get("PS5_ELFLDR_PORT", str(DEFAULT_ELFLDR_PORT)))
         raw_payload = os.environ.get("PS5_PAYLOAD_PATH", "").strip()
         payload_path = Path(raw_payload) if raw_payload else None
+        raw_clips = os.environ.get("PS5_CLIPS_DIR", "").strip()
+        clips_dir = (
+            Path(raw_clips).expanduser()
+            if raw_clips
+            else Path(tempfile.gettempdir()) / "ps5-screen-mcp-clips"
+        )
         return cls(
             host=host,
             pin=pin,
             shot_port=shot_port,
             elfldr_port=elfldr_port,
             payload_path=payload_path,
+            clips_dir=clips_dir,
         )
 
 
@@ -183,6 +199,139 @@ class DeployResult:
     host: str
     elfldr_port: int
     ping: PingResult
+
+
+@dataclass(frozen=True)
+class StreamFrame:
+    """Frame H.264 Annex-B recebido em modo STREAM."""
+
+    pts_us: int
+    flags: int
+    data: bytes
+
+    @property
+    def is_idr(self) -> bool:
+        return bool(self.flags & STREAM_FLAG_IDR)
+
+
+class PS5StreamReader:
+    """Leitor assíncrono de frames H.264 de uma conexão TCP STREAM ativa."""
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        filename: str,
+        fmt: ShotFormat,
+        max_duration_sec: int,
+    ) -> None:
+        self._reader = reader
+        self._writer = writer
+        self.filename = filename
+        self.format = fmt
+        self.max_duration_sec = max_duration_sec
+        self._stop_sent = False
+        self._closed = False
+        self.eos_received = False
+
+    async def read_frame(self, timeout: float = 10.0) -> StreamFrame | None:
+        """Lê o próximo (StreamFrameHeader, bytes); retorna None ao receber EOS (data_len==0)."""
+        if self._closed or self.eos_received:
+            return None
+        try:
+            hdr_bytes = await asyncio.wait_for(
+                self._reader.readexactly(STREAM_FRAME_HEADER_SIZE),
+                timeout=timeout,
+            )
+        except asyncio.IncompleteReadError as exc:
+            if not exc.partial:
+                self.eos_received = True
+                return None
+            raise PS5ProtocolError(
+                f"Cabeçalho de frame STREAM truncado: {len(exc.partial)} de "
+                f"{STREAM_FRAME_HEADER_SIZE} bytes"
+            ) from exc
+        except asyncio.TimeoutError as exc:
+            raise PS5TimeoutError(
+                ShotStatus.TIMEOUT,
+                f"Tempo esgotado aguardando frame do STREAM ({timeout:.1f}s)",
+            ) from exc
+        except OSError as exc:
+            raise PS5ConnectionError(f"Erro de I/O lendo cabeçalho STREAM: {exc}") from exc
+
+        pts_us, flags, data_len = STREAM_FRAME_HEADER_STRUCT.unpack(hdr_bytes)
+        if data_len == 0:
+            self.eos_received = True
+            return None
+        if data_len > MAX_STREAM_FRAME_BYTES:
+            raise PS5ProtocolError(
+                f"Frame STREAM excede limite de segurança: {data_len} bytes"
+            )
+
+        try:
+            payload = await asyncio.wait_for(
+                self._reader.readexactly(data_len),
+                timeout=timeout,
+            )
+        except asyncio.IncompleteReadError as exc:
+            raise PS5ProtocolError(
+                f"Payload de frame STREAM truncado: {len(exc.partial)} de {data_len} bytes"
+            ) from exc
+        except asyncio.TimeoutError as exc:
+            raise PS5TimeoutError(
+                ShotStatus.TIMEOUT,
+                f"Tempo esgotado lendo payload de frame STREAM ({timeout:.1f}s)",
+            ) from exc
+        except OSError as exc:
+            raise PS5ConnectionError(f"Erro de I/O lendo payload STREAM: {exc}") from exc
+
+        return StreamFrame(pts_us=pts_us, flags=flags, data=payload)
+
+    async def send_stop(self, timeout: float = 5.0) -> None:
+        """Envia STOP\\n no socket sem ler (seguro enquanto um reader task lê o stream)."""
+        if self._closed or self._stop_sent:
+            return
+        self._stop_sent = True
+        try:
+            self._writer.write(b"STOP\n")
+            await asyncio.wait_for(self._writer.drain(), timeout=timeout)
+        except (OSError, asyncio.TimeoutError):
+            pass
+
+    async def request_stop(self, drain: bool = True, timeout: float = 5.0) -> None:
+        """Envia STOP\\n ao PS5 e opcionalmente drena frames até o sentinela EOS (data_len==0)."""
+        await self.send_stop(timeout=timeout)
+        if drain and not self._closed:
+            deadline = time.monotonic() + timeout
+            try:
+                while not self.eos_received:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    frame = await self.read_frame(timeout=remaining)
+                    if frame is None:
+                        break
+            except PS5Error:
+                pass
+            finally:
+                await self.close()
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._writer.close()
+            await self._writer.wait_closed()
+        except OSError:
+            pass
+
+    async def __aenter__(self) -> "PS5StreamReader":
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
 
 
 class PS5ShotClient:
@@ -417,6 +566,93 @@ class PS5ShotClient:
             timeout=socket_timeout,
             require_auth=True,
         )
+
+    async def open_stream(
+        self,
+        max_duration_sec: int = PS5_STREAM_DEFAULT_SEC,
+        timeout: float = 15.0,
+    ) -> PS5StreamReader:
+        """Autentica com PIN, inicia STREAM <max_sec> e devolve o leitor de frames H.264."""
+        if not isinstance(max_duration_sec, int) or isinstance(max_duration_sec, bool):
+            raise ValueError("max_duration_sec deve ser um inteiro")
+        if not (1 <= max_duration_sec <= PS5_STREAM_MAX_SEC):
+            raise ValueError(
+                f"max_duration_sec deve estar entre 1 e {PS5_STREAM_MAX_SEC}, "
+                f"recebido {max_duration_sec}"
+            )
+
+        reader, writer = await self._connect(
+            self.shot_port, timeout=min(self.connect_timeout, timeout)
+        )
+        try:
+            await self._authenticate(reader, writer, timeout=min(5.0, timeout))
+            writer.write(f"STREAM {max_duration_sec}\n".encode("ascii"))
+            await asyncio.wait_for(writer.drain(), timeout=timeout)
+
+            header_bytes = await asyncio.wait_for(
+                reader.readexactly(SHOT_HEADER_SIZE),
+                timeout=timeout,
+            )
+            magic, status, fmt_raw, filename_len, data_len = SHOT_HEADER_STRUCT.unpack(
+                header_bytes
+            )
+
+            if magic != SHOT_MAGIC:
+                raise PS5ProtocolError(
+                    f"Invalid ShotHeader magic: expected 0x{SHOT_MAGIC:08X}, got 0x{magic:08X}"
+                )
+
+            if status != ShotStatus.OK:
+                if status == ShotStatus.TIMEOUT:
+                    raise PS5TimeoutError(status)
+                if status == ShotStatus.NOT_FOUND:
+                    raise PS5NotFoundError(status)
+                if status == ShotStatus.AUTH:
+                    raise PS5AuthError(status)
+                if status == ShotStatus.RATE_LIMIT:
+                    raise PS5RateLimitError(status)
+                raise PS5CaptureError(status)
+
+            if data_len != 0:
+                raise PS5ProtocolError(
+                    f"Esperado data_len=0 no cabeçalho STREAM, recebido {data_len}"
+                )
+            if filename_len > MAX_FILENAME_LEN:
+                raise PS5ProtocolError(f"Filename length exceeds limit: {filename_len}")
+
+            filename_bytes = (
+                await asyncio.wait_for(reader.readexactly(filename_len), timeout=timeout)
+                if filename_len > 0
+                else b""
+            )
+            try:
+                fmt = ShotFormat(fmt_raw)
+            except ValueError:
+                fmt = ShotFormat.UNKNOWN
+
+            return PS5StreamReader(
+                reader,
+                writer,
+                filename=filename_bytes.decode("utf-8", errors="replace"),
+                fmt=fmt,
+                max_duration_sec=max_duration_sec,
+            )
+        except Exception as exc:
+            await self._close_writer(writer)
+            if isinstance(exc, PS5Error):
+                raise
+            if isinstance(exc, asyncio.IncompleteReadError):
+                raise PS5ProtocolError(
+                    f"Cabeçalho STREAM truncado: {len(exc.partial)} de {exc.expected} bytes"
+                ) from exc
+            if isinstance(exc, asyncio.TimeoutError):
+                raise PS5TimeoutError(
+                    ShotStatus.TIMEOUT,
+                    f"Tempo esgotado iniciando STREAM ({timeout:.1f}s)",
+                ) from exc
+            if isinstance(exc, OSError):
+                raise PS5ConnectionError(f"Erro de I/O iniciando STREAM: {exc}") from exc
+            raise
 
     async def latest(self, timeout: float = 15.0) -> ShotResponse:
         """Autentica com PIN e busca a captura mais recente em /user/av_contents/photo/."""

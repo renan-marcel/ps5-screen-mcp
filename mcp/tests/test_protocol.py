@@ -7,16 +7,22 @@ import asyncio
 import base64
 import io
 import json
+import time
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 
+import av
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ImageContent, TextContent
 from PIL import Image
 
 from ps5_screenshot_mcp.client import (
     SHOT_HEADER_STRUCT,
     SHOT_MAGIC,
+    STREAM_FLAG_IDR,
+    STREAM_FRAME_HEADER_STRUCT,
     PS5AuthError,
     PS5CaptureError,
     PS5NotFoundError,
@@ -29,11 +35,19 @@ from ps5_screenshot_mcp.client import (
 )
 from ps5_screenshot_mcp.server import (
     mcp,
+    ps5_cancel_recording,
     ps5_deploy_payload,
     ps5_get_latest_screenshot,
+    ps5_inspect_clip_range,
+    ps5_record_clip,
+    ps5_recording_status,
     ps5_screenshot_status,
+    ps5_start_recording,
+    ps5_stop_recording,
     ps5_take_screenshot,
+    recording_manager,
 )
+from ps5_screenshot_mcp.video_proc import probe_video
 
 
 def _sample_image_bytes(width: int, height: int, fmt: str = "PNG") -> bytes:
@@ -41,6 +55,36 @@ def _sample_image_bytes(width: int, height: int, fmt: str = "PNG") -> bytes:
     buf = io.BytesIO()
     img.save(buf, format=fmt)
     return buf.getvalue()
+
+
+_CACHED_H264_FRAMES: list[tuple[bool, bytes]] | None = None
+
+
+def _sample_h264_stream_frames() -> list[tuple[bool, bytes]]:
+    """Gera (em cache) um pequeno GOP H.264 Annex-B sintético para o mock STREAM."""
+    global _CACHED_H264_FRAMES
+    if _CACHED_H264_FRAMES is not None:
+        return _CACHED_H264_FRAMES
+
+    colors = [(220, 40, 40), (40, 200, 60), (40, 80, 220), (230, 210, 40)]
+    enc = av.CodecContext.create("libx264", "w")
+    enc.width = 320
+    enc.height = 180
+    enc.pix_fmt = "yuv420p"
+    enc.time_base = Fraction(1, 30)
+    enc.options = {"preset": "ultrafast", "tune": "zerolatency", "g": "1"}
+    enc.open()
+
+    frames: list[tuple[bool, bytes]] = []
+    for idx, color in enumerate(colors):
+        vf = av.VideoFrame.from_image(Image.new("RGB", (320, 180), color=color))
+        vf.pts = idx
+        for pkt in enc.encode(vf):
+            frames.append((True, bytes(pkt)))
+    for pkt in enc.encode(None):
+        frames.append((True, bytes(pkt)))
+    _CACHED_H264_FRAMES = frames
+    return frames
 
 
 def _image_mime(block: ImageContent) -> str:
@@ -68,6 +112,12 @@ class MockPS5State:
     latest_bytes: bytes = field(default_factory=lambda: _sample_image_bytes(1600, 900, "JPEG"))
     bad_magic: bool = False
     capture_delay_s: float = 0.0
+    stream_status: int = ShotStatus.OK
+    stream_frame_interval_s: float = 0.04
+    stream_watchdog_override_s: float | None = None
+    stream_stop_received: bool = False
+    stream_eos_sent: bool = False
+    stream_frames_sent: int = 0
     commands_received: list[str] = field(default_factory=list)
     elfldr_received: bytes = b""
     shutdown_called: bool = False
@@ -169,6 +219,42 @@ class MockPS5Server:
                     )
                     await writer.drain()
                     break
+                elif cmd.startswith("STREAM"):
+                    if not authed:
+                        st = ShotStatus.RATE_LIMIT if self.state.locked else ShotStatus.AUTH
+                        writer.write(self._pack_shot(st, ShotFormat.UNKNOWN, "", b""))
+                        await writer.drain()
+                        break
+                    arg_str = cmd[6:].strip()
+                    max_sec = 30
+                    if arg_str:
+                        if not arg_str.isdigit():
+                            writer.write(
+                                self._pack_shot(
+                                    ShotStatus.INVALID_ARG, ShotFormat.UNKNOWN, "", b""
+                                )
+                            )
+                            await writer.drain()
+                            break
+                        max_sec = int(arg_str)
+                        if not (1 <= max_sec <= 120):
+                            writer.write(
+                                self._pack_shot(
+                                    ShotStatus.INVALID_ARG, ShotFormat.UNKNOWN, "", b""
+                                )
+                            )
+                            await writer.drain()
+                            break
+                    if self.state.stream_status != ShotStatus.OK:
+                        writer.write(
+                            self._pack_shot(
+                                self.state.stream_status, ShotFormat.UNKNOWN, "", b""
+                            )
+                        )
+                        await writer.drain()
+                        break
+                    await self._serve_stream(reader, writer, max_sec)
+                    break
                 elif cmd == "LATEST":
                     if not authed:
                         st = ShotStatus.RATE_LIMIT if self.state.locked else ShotStatus.AUTH
@@ -201,6 +287,83 @@ class MockPS5Server:
             writer.close()
             await writer.wait_closed()
 
+    async def _serve_stream(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        max_sec: int,
+    ) -> None:
+        magic = 0xDEADBEEF if self.state.bad_magic else SHOT_MAGIC
+        fname = b"avcap2_stream.h264"
+        writer.write(
+            SHOT_HEADER_STRUCT.pack(magic, ShotStatus.OK, int(ShotFormat.H264), len(fname), 0)
+            + fname
+        )
+        await writer.drain()
+
+        samples = _sample_h264_stream_frames()
+        watchdog_s = (
+            self.state.stream_watchdog_override_s
+            if self.state.stream_watchdog_override_s is not None
+            else float(max_sec)
+        )
+        t0 = time.monotonic()
+        idx = 0
+
+        stop_event = asyncio.Event()
+        eof_event = asyncio.Event()
+
+        async def _watch_stop() -> None:
+            try:
+                while True:
+                    line = await reader.readline()
+                    if not line:
+                        eof_event.set()
+                        return
+                    if line.decode("utf-8", errors="replace").strip() == "STOP":
+                        self.state.stream_stop_received = True
+                        stop_event.set()
+                        return
+            except Exception:
+                eof_event.set()
+
+        watcher = asyncio.create_task(_watch_stop())
+        try:
+            while not stop_event.is_set() and not eof_event.is_set():
+                elapsed = time.monotonic() - t0
+                if elapsed >= watchdog_s:
+                    break
+
+                is_idr, frame_bytes = samples[idx % len(samples)]
+                pts_us = int(elapsed * 1_000_000)
+                flags = STREAM_FLAG_IDR if (idx == 0 or is_idr) else 0
+                writer.write(
+                    STREAM_FRAME_HEADER_STRUCT.pack(pts_us, flags, len(frame_bytes))
+                    + frame_bytes
+                )
+                await writer.drain()
+                self.state.stream_frames_sent += 1
+                idx += 1
+
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=self.state.stream_frame_interval_s)
+                except asyncio.TimeoutError:
+                    pass
+
+            if not eof_event.is_set():
+                end_us = int((time.monotonic() - t0) * 1_000_000)
+                writer.write(STREAM_FRAME_HEADER_STRUCT.pack(end_us, 0, 0))
+                await writer.drain()
+                self.state.stream_eos_sent = True
+        except (OSError, ConnectionResetError, BrokenPipeError):
+            pass
+        finally:
+            watcher.cancel()
+            try:
+                await watcher
+            except asyncio.CancelledError:
+                pass
+
 
 @pytest.fixture
 async def mock_ps5():
@@ -213,12 +376,18 @@ async def mock_ps5():
 
 
 @pytest.fixture
-def configured_env(mock_ps5: MockPS5Server, monkeypatch: pytest.MonkeyPatch) -> MockPS5Server:
+async def configured_env(
+    mock_ps5: MockPS5Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     monkeypatch.setenv("PS5_HOST", "127.0.0.1")
     monkeypatch.setenv("PS5_SHOT_PIN", mock_ps5.state.pin)
     monkeypatch.setenv("PS5_SHOT_PORT", str(mock_ps5.shot_port))
     monkeypatch.setenv("PS5_ELFLDR_PORT", str(mock_ps5.elfldr_port))
-    return mock_ps5
+    monkeypatch.setenv("PS5_CLIPS_DIR", str(tmp_path / "clips"))
+    try:
+        yield mock_ps5
+    finally:
+        await recording_manager.shutdown()
 
 
 async def test_client_ping_probe_without_pin_and_shutdown_with_pin(mock_ps5: MockPS5Server) -> None:
@@ -368,15 +537,169 @@ async def test_mcp_tool_deploy_payload(
 
 async def test_fastmcp_registered_tools_dispatch(configured_env: MockPS5Server) -> None:
     tools = await mcp.list_tools()
-    tool_names = {t.name for t in tools}
+    tool_by_name = {t.name: t for t in tools}
     assert {
         "ps5_take_screenshot",
         "ps5_get_latest_screenshot",
         "ps5_screenshot_status",
         "ps5_deploy_payload",
-    }.issubset(tool_names)
+        "ps5_start_recording",
+        "ps5_stop_recording",
+        "ps5_cancel_recording",
+        "ps5_recording_status",
+        "ps5_record_clip",
+        "ps5_inspect_clip_range",
+    }.issubset(tool_by_name.keys())
+
+    # Context injection não deve aparecer como parâmetro público do schema JSON
+    record_clip_schema = tool_by_name["ps5_record_clip"].model_dump(by_alias=True)["inputSchema"]
+    record_clip_props = record_clip_schema.get("properties", {})
+    assert "ctx" not in record_clip_props
 
     result = await mcp.call_tool("ps5_take_screenshot", {"max_width": 640})
     blocks = result.content if hasattr(result, "content") else result
     assert any(isinstance(b, ImageContent) and _image_mime(b) == "image/jpeg" for b in blocks)
     assert any(isinstance(b, TextContent) and "640x360" in b.text for b in blocks)
+
+
+async def test_client_open_stream_and_request_stop(mock_ps5: MockPS5Server) -> None:
+    client = PS5ShotClient("127.0.0.1", mock_ps5.shot_port, mock_ps5.elfldr_port, pin="617333")
+    async with await client.open_stream(max_duration_sec=10) as stream:
+        assert stream.filename == "avcap2_stream.h264"
+        assert stream.format == ShotFormat.H264
+        f0 = await stream.read_frame(timeout=5.0)
+        f1 = await stream.read_frame(timeout=5.0)
+        assert f0 is not None and f0.is_idr and len(f0.data) > 0
+        assert f1 is not None and f1.pts_us >= f0.pts_us
+        await stream.request_stop(drain=True, timeout=5.0)
+
+    assert "STREAM 10" in mock_ps5.state.commands_received
+    assert mock_ps5.state.stream_stop_received is True
+    assert mock_ps5.state.stream_eos_sent is True
+
+
+async def test_recording_start_status_stop_grid_and_frames(
+    configured_env: MockPS5Server, tmp_path: Path
+) -> None:
+    # 1. Start -> Status -> Stop (grid + save_local_path)
+    started = json.loads(await ps5_start_recording(max_duration_sec=15, label="boss_fight"))
+    assert started["status"] == "recording"
+    assert started["max_duration_sec"] == 15
+    rec_id = started["recording_id"]
+
+    await asyncio.sleep(0.25)
+
+    st = json.loads(await ps5_recording_status())
+    assert st["state"] == "recording"
+    assert st["recording_id"] == rec_id
+    assert st["frames_received"] >= 2
+
+    # Screenshot e segundo start devem falhar enquanto gravação está ativa
+    with pytest.raises(ToolError, match="gravação ativa"):
+        await ps5_take_screenshot()
+    with pytest.raises(ToolError, match="gravação em andamento"):
+        await ps5_start_recording()
+
+    saved_mp4 = tmp_path / "exported" / "clip.mp4"
+    blocks = await ps5_stop_recording(
+        return_mode="grid",
+        max_frames=4,
+        max_width=640,
+        save_local_path=str(saved_mp4),
+    )
+    img_blocks = [b for b in blocks if isinstance(b, ImageContent)]
+    txt_blocks = [b for b in blocks if isinstance(b, TextContent)]
+    assert len(img_blocks) == 1
+    assert len(txt_blocks) == 1
+    meta = json.loads(txt_blocks[0].text)
+    assert meta["return_mode"] == "grid"
+    assert meta["finished_by_watchdog"] is False
+    assert meta["saved_local_path"] == str(saved_mp4.resolve())
+    assert Path(meta["video_path"]).is_file()
+    assert saved_mp4.is_file()
+    assert probe_video(saved_mp4).frame_count >= 2
+    assert configured_env.state.stream_stop_received is True
+
+    # Status volta para idle
+    assert json.loads(await ps5_recording_status())["state"] == "idle"
+
+    # 2. Start -> Stop (frames)
+    await ps5_start_recording(max_duration_sec=10)
+    await asyncio.sleep(0.25)
+    blocks_frames = await ps5_stop_recording(
+        return_mode="frames", max_frames=3, max_width=320
+    )
+    img_frames = [b for b in blocks_frames if isinstance(b, ImageContent)]
+    assert 1 <= len(img_frames) <= 3
+
+    # 3. Start -> Stop (none)
+    await ps5_start_recording(max_duration_sec=10)
+    await asyncio.sleep(0.2)
+    blocks_none = await ps5_stop_recording(return_mode="none")
+    assert all(isinstance(b, TextContent) for b in blocks_none)
+    meta_none = json.loads(blocks_none[0].text)
+    assert Path(meta_none["video_path"]).is_file()
+
+
+async def test_recording_cancel_cleans_up_temp_files(
+    configured_env: MockPS5Server, tmp_path: Path
+) -> None:
+    await ps5_start_recording(max_duration_sec=20, label="cancel_me")
+    await asyncio.sleep(0.18)
+
+    cancelled = json.loads(await ps5_cancel_recording())
+    assert cancelled["status"] == "cancelled"
+    assert configured_env.state.stream_stop_received is True
+    assert json.loads(await ps5_recording_status())["state"] == "idle"
+
+    clips_dir = tmp_path / "clips"
+    assert list(clips_dir.glob("*")) == []
+
+
+async def test_record_clip_atomic_and_inspect(configured_env: MockPS5Server) -> None:
+    blocks = await ps5_record_clip(
+        duration_sec=0.35,
+        return_mode="frames",
+        max_frames=4,
+        max_width=320,
+    )
+    img_blocks = [b for b in blocks if isinstance(b, ImageContent)]
+    txt_blocks = [b for b in blocks if isinstance(b, TextContent)]
+    assert len(img_blocks) >= 1
+    meta = json.loads(txt_blocks[0].text)
+    assert Path(meta["video_path"]).is_file()
+    assert json.loads(await ps5_recording_status())["state"] == "idle"
+
+    # Inspecionar o clipe recém-gravado localmente via ps5_inspect_clip_range
+    inspected = await ps5_inspect_clip_range(
+        video_path=meta["video_path"],
+        start_sec=0.0,
+        end_sec=max(0.1, meta["duration_sec"]),
+        max_frames=2,
+        return_mode="grid",
+    )
+    assert any(isinstance(b, ImageContent) for b in inspected)
+
+
+async def test_recording_finished_by_watchdog(configured_env: MockPS5Server) -> None:
+    configured_env.state.stream_watchdog_override_s = 0.22
+
+    await ps5_start_recording(max_duration_sec=10, label="watchdog")
+    # Aguarda o watchdog do mock enviar EOS e o recorder finalizar o MP4
+    for _ in range(40):
+        st = json.loads(await ps5_recording_status())
+        if st["state"] == "finished_by_watchdog":
+            break
+        await asyncio.sleep(0.05)
+
+    st = json.loads(await ps5_recording_status())
+    assert st["state"] == "finished_by_watchdog"
+    assert "video_path" in st
+    assert Path(st["video_path"]).is_file()
+    assert configured_env.state.stream_eos_sent is True
+
+    # ps5_stop_recording coleta o clipe finalizado pelo watchdog e libera para idle
+    blocks = await ps5_stop_recording(return_mode="grid", max_frames=3)
+    meta = json.loads([b for b in blocks if isinstance(b, TextContent)][0].text)
+    assert meta["finished_by_watchdog"] is True
+    assert json.loads(await ps5_recording_status())["state"] == "idle"

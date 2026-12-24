@@ -205,20 +205,29 @@ Qualquer cliente que aceite servidores MCP locais (stdio) funciona com estes dad
 | `PS5_SHOT_PORT` | Opcional; padrão `9095` |
 | `PS5_ELFLDR_PORT` | Opcional; padrão `9021` |
 | `PS5_PAYLOAD_PATH` | Opcional; caminho local para `ps5-shotd.elf` |
+| `PS5_CLIPS_DIR` | Opcional; pasta local para clipes `.mp4` (padrão: `<tempdir>/ps5-screen-mcp-clips`) |
 
 ### O que pedir
 
 - "Tire um print do PS5 agora e me diga o que aparece na tela."
 - "Capture a tela em 1920x1080 e salve em `evidencias/teste.jpg`."
+- "Grave um clipe de 5 segundos do jogo e me mostre os frames em grade para ver se há flicker."
+- "Comece a gravar a tela do PS5 enquanto eu reproduzo o bug, depois pare e inspecione entre 2.0s e 3.5s."
 - "Mostre o último print salvo na galeria do PS5."
 - "O `ps5-shotd` está rodando? Rode o diagnóstico `PROBE`."
 
 | Ferramenta | O que faz | Precisa de PIN |
 |---|---|---|
-| `ps5_screenshot_status` | Consulta `PING` (versão, firmware) e opcionalmente `PROBE` (Avcap2 / ResourceArbitrator) | Não |
+| `ps5_screenshot_status` | Consulta `PING` (versão, firmware, estado da gravação) e opcionalmente `PROBE` (Avcap2 / ResourceArbitrator) | Não |
 | `ps5_take_screenshot` | Captura 1 keyframe H.264 1080p ao vivo via `libSceAvcap2`, decodifica/redimensiona e retorna `ImageContent` + metadados | Sim |
 | `ps5_get_latest_screenshot` | Retorna a captura mais recente já existente em `/user/av_contents/photo/` (PNG, JPG ou JXR) | Sim |
 | `ps5_deploy_payload` | Envia `ps5-shotd.elf` ao `elfldr` (`:9021`) e confirma o boot com `PING` | Não |
+| `ps5_start_recording` | Inicia gravação assíncrona em background (`1..120s`, 1080p H.264 -> `.mp4` local) e retorna imediatamente | Sim |
+| `ps5_stop_recording` | Para a gravação ativa, libera o recurso `180`, finaliza o `.mp4` e devolve grade (`grid`), `frames` ou só metadados (`none`) | Sim |
+| `ps5_cancel_recording` | Interrompe a gravação ativa, libera o recurso `180` e apaga os arquivos temporários | Sim |
+| `ps5_recording_status` | Consulta estado (`idle`, `recording`, `stopping`, `finished_by_watchdog`), tempo decorrido e contagem de frames | Não |
+| `ps5_record_clip` | Atalho atômico: grava um clipe de `duration_sec` segundos e devolve os frames ou grade com timestamps `MM:SS.ss` | Sim |
+| `ps5_inspect_clip_range` | Extrai frames de um intervalo `[start_sec, end_sec]` de um `.mp4` local sem precisar conectar ao PS5 | Não |
 
 ### Problemas comuns
 
@@ -243,11 +252,15 @@ exigem `AUTH <PIN>\n` antes na mesma conexão TCP.
 | `PROBE\n` | `OK <detalhes>\n` | Diagnóstico de módulos `libSceAvcap2` / `libSceResourceArbitrator` (sem PIN) |
 | `AUTH <pin>\n` | `OK AUTH\n` / `ERR 401 BAD_PIN\n` / `ERR 429 LOCKED\n` | Autentica a conexão TCP (5 erros bloqueiam por 30 s) |
 | `CAPTURE <cleanup:0\|1> <timeout_ms>\n` | `ShotHeader` (24 B) + `filename` + `data` (H.264) | Captura 1 keyframe H.264 1080p ao vivo e libera o encoder |
+| `STREAM [max_sec]\n` | `ShotHeader` (`data_len=0`) + `filename` + frames `StreamFrameHeader` (16 B) + H.264 | Transmite frames H.264 ao vivo até `STOP\n`, desconexão ou watchdog (`1..120s`, padrão `30s`) |
+| `STOP\n` *(durante `STREAM`)* | `StreamFrameHeader` sentinela (`data_len=0`) | Encerra o stream limpo e libera imediatamente o recurso `180` |
 | `LATEST\n` | `ShotHeader` (24 B) + `filename` + `data` | Envia o último arquivo de `/user/av_contents/photo/` |
 | `SHUTDOWN\n` | `OK BYE\n` | Encerra o daemon de forma limpa |
 
 Cabeçalho binário `ShotHeader` (Little-Endian, packed, 24 bytes): `magic = 0x50533553 ("PS5S")`, `status`,
-`format` (`1=PNG`, `2=JPG`, `3=JXR`, `4=H264`), `filename_len` (`uint32`), `data_len` (`uint64`).
+`format` (`1=PNG`, `2=JPG`, `3=JXR`, `4=H264`), `filename_len` (`uint32`), `data_len` (`uint64`; `0` no modo `STREAM`).
+No modo `STREAM`, cada frame é precedido por `StreamFrameHeader` (Little-Endian, packed, 16 bytes): `pts_us` (`uint64`),
+`flags` (`uint32`, bit 0 = IDR) e `data_len` (`uint32`; `0` = EOS limpo).
 
 ## Limites
 

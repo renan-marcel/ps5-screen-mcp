@@ -13,6 +13,7 @@
 static void
 test_protocol_header(void) {
     assert(sizeof(ShotHeader) == 24);
+    assert(sizeof(StreamFrameHeader) == 16);
     assert(SHOT_HEADER_MAGIC == 0x50533553U);
     assert(SHOT_FMT_PNG == 1);
     assert(SHOT_FMT_JPG == 2);
@@ -20,6 +21,41 @@ test_protocol_header(void) {
     assert(SHOT_FMT_H264 == 4);
     assert(SHOT_ERR_AUTH == 8);
     assert(SHOT_ERR_RATE_LIMIT == 9);
+    assert(PS5_STREAM_DEFAULT_SEC == 30U);
+    assert(PS5_STREAM_MAX_SEC == 120U);
+    assert(STREAM_FLAG_IDR == 1U);
+}
+
+static void
+test_stream_arg_validation(void) {
+    uint32_t max_sec = 0;
+
+    /* Default when omitted or blank */
+    assert(shot_parse_stream_max_sec(NULL, &max_sec) == true);
+    assert(max_sec == PS5_STREAM_DEFAULT_SEC);
+    assert(shot_parse_stream_max_sec("", &max_sec) == true);
+    assert(max_sec == PS5_STREAM_DEFAULT_SEC);
+    assert(shot_parse_stream_max_sec("   \t ", &max_sec) == true);
+    assert(max_sec == PS5_STREAM_DEFAULT_SEC);
+
+    /* Valid boundaries and whitespace */
+    assert(shot_parse_stream_max_sec("1", &max_sec) == true);
+    assert(max_sec == 1U);
+    assert(shot_parse_stream_max_sec(" 45  ", &max_sec) == true);
+    assert(max_sec == 45U);
+    assert(shot_parse_stream_max_sec("120", &max_sec) == true);
+    assert(max_sec == 120U);
+
+    /* Invalid values */
+    assert(shot_parse_stream_max_sec("0", &max_sec) == false);
+    assert(shot_parse_stream_max_sec("121", &max_sec) == false);
+    assert(shot_parse_stream_max_sec("-5", &max_sec) == false);
+    assert(shot_parse_stream_max_sec("+10", &max_sec) == false);
+    assert(shot_parse_stream_max_sec("10abc", &max_sec) == false);
+    assert(shot_parse_stream_max_sec("10 20", &max_sec) == false);
+    assert(shot_parse_stream_max_sec("abc", &max_sec) == false);
+    assert(shot_parse_stream_max_sec("99999999999999999999999", &max_sec) == false);
+    assert(shot_parse_stream_max_sec("10", NULL) == false);
 }
 
 static void
@@ -93,6 +129,7 @@ test_pin_lifecycle_and_lockout(void) {
 int
 main(void) {
     test_protocol_header();
+    test_stream_arg_validation();
     test_format_detection();
     test_pin_lifecycle_and_lockout();
     puts("test_unit: all checks passed");

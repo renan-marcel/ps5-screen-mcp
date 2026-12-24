@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "capture_backend.h"
+#include "photo_watcher.h"
 #include "protocol.h"
 
+#include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -13,6 +16,7 @@
 #include <string.h>
 #include <sys/param.h>
 #include <sys/proc.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
@@ -182,6 +186,15 @@ monotonic_ms(void) {
         return 0;
     }
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static uint64_t
+monotonic_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
 }
 
 static void
@@ -494,26 +507,52 @@ capture_backend_probe(char *out_buf, size_t out_size) {
     return 0;
 }
 
-uint32_t
-capture_backend_capture_h264(uint32_t timeout_ms,
-                             uint8_t **out_buf,
-                             size_t *out_len,
-                             char *detail_buf,
-                             size_t detail_size) {
+typedef struct avcap_session {
+    intptr_t handle;
+    int      video_mode;
+    bool     registered;
+    bool     requested;
+    bool     av_initialized;
+    bool     opened;
+    bool     started;
+    uint8_t *frame_buf;
+    uint8_t  headers[512];
+    int      headers_len;
+} avcap_session_t;
+
+static void
+avcap_session_close(avcap_session_t *s) {
+    if (!s) {
+        return;
+    }
+    if (s->started) {
+        (void)g_api.av_stop(s->handle);
+    }
+    if (s->opened) {
+        (void)g_api.av_close(s->handle);
+    }
+    if (s->av_initialized) {
+        (void)g_api.av_terminate();
+    }
+    if (s->requested) {
+        (void)g_api.ra_request(AVCAP_RESOURCE_2K, "STOP", NULL, (int)getpid());
+    }
+    if (s->registered) {
+        (void)g_api.ra_unregister(AVCAP_RESOURCE_2K);
+    }
+    free(s->frame_buf);
+    memset(s, 0, sizeof(*s));
+}
+
+static uint32_t
+avcap_session_open(avcap_session_t *s,
+                   uint64_t deadline_ms,
+                   char *detail_buf,
+                   size_t detail_size) {
     uint32_t status = SHOT_ERR_INTERNAL;
-    intptr_t handle = 0;
-    bool registered = false;
-    bool requested = false;
-    bool av_initialized = false;
-    bool opened = false;
-    bool started = false;
-    uint8_t *frame_buf = NULL;
-    uint8_t *result_buf = NULL;
-    uint64_t deadline;
     int rc;
 
-    *out_buf = NULL;
-    *out_len = 0;
+    memset(s, 0, sizeof(*s));
 
     if (!g_api.initialized) {
         capture_backend_init();
@@ -525,13 +564,8 @@ capture_backend_capture_h264(uint32_t timeout_ms,
         return SHOT_ERR_CAPTURE_UNAVAILABLE;
     }
 
-    if (timeout_ms < 1000U) {
-        timeout_ms = 1000U;
-    }
-    deadline = monotonic_ms() + (uint64_t)timeout_ms;
-
-    frame_buf = (uint8_t *)malloc(AVCAP_FRAME_BUFFER_BYTES);
-    if (!frame_buf) {
+    s->frame_buf = (uint8_t *)malloc(AVCAP_FRAME_BUFFER_BYTES);
+    if (!s->frame_buf) {
         return SHOT_ERR_INTERNAL;
     }
 
@@ -543,7 +577,7 @@ capture_backend_capture_h264(uint32_t timeout_ms,
             if (detail_buf && detail_size > 0) {
                 snprintf(detail_buf, detail_size, "ra_list rc=0x%08x", status);
             }
-            goto cleanup;
+            goto fail;
         }
         bool busy = false;
         for (size_t i = 0; i < 32; ++i) {
@@ -555,12 +589,12 @@ capture_backend_capture_h264(uint32_t timeout_ms,
         if (!busy) {
             break;
         }
-        if (attempt == 39 || monotonic_ms() >= deadline) {
+        if (attempt == 39 || monotonic_ms() >= deadline_ms) {
             status = SHOT_ERR_TIMEOUT;
             if (detail_buf && detail_size > 0) {
                 snprintf(detail_buf, detail_size, "resource %d busy", AVCAP_RESOURCE_2K);
             }
-            goto cleanup;
+            goto fail;
         }
         usleep(20000);
     }
@@ -576,29 +610,29 @@ capture_backend_capture_h264(uint32_t timeout_ms,
         if (detail_buf && detail_size > 0) {
             snprintf(detail_buf, detail_size, "ra_register rc=0x%08x", status);
         }
-        goto cleanup;
+        goto fail;
     }
-    registered = true;
+    s->registered = true;
 
-    requested = true;
+    s->requested = true;
     rc = g_api.ra_request(AVCAP_RESOURCE_2K, "RUNNING", NULL, (int)getpid());
     if (rc < 0) {
         status = (uint32_t)rc;
         if (detail_buf && detail_size > 0) {
             snprintf(detail_buf, detail_size, "ra_request RUNNING rc=0x%08x", status);
         }
-        goto cleanup;
+        goto fail;
     }
 
     while (!atomic_load(&g_ra_granted) &&
            !atomic_load(&g_ra_revoked) &&
            !atomic_load(&g_ra_refused)) {
-        if (monotonic_ms() >= deadline) {
+        if (monotonic_ms() >= deadline_ms) {
             status = SHOT_ERR_TIMEOUT;
             if (detail_buf && detail_size > 0) {
                 snprintf(detail_buf, detail_size, "ra grant timeout");
             }
-            goto cleanup;
+            goto fail;
         }
         usleep(10000);
     }
@@ -613,7 +647,7 @@ capture_backend_capture_h264(uint32_t timeout_ms,
                      atomic_load(&g_ra_refused),
                      atomic_load(&g_ra_refused_val));
         }
-        goto cleanup;
+        goto fail;
     }
 
     rc = g_api.av_init();
@@ -622,19 +656,19 @@ capture_backend_capture_h264(uint32_t timeout_ms,
         if (detail_buf && detail_size > 0) {
             snprintf(detail_buf, detail_size, "sceAvcap2Initialize rc=0x%08x", status);
         }
-        goto cleanup;
+        goto fail;
     }
-    av_initialized = true;
+    s->av_initialized = true;
 
     int video_mode = 0;
-    while (monotonic_ms() < deadline) {
+    while (monotonic_ms() < deadline_ms) {
         rc = g_api.av_get_mode(&video_mode);
         if (rc != 0) {
             status = (uint32_t)rc;
             if (detail_buf && detail_size > 0) {
                 snprintf(detail_buf, detail_size, "GetVideoOutMode rc=0x%08x", status);
             }
-            goto cleanup;
+            goto fail;
         }
         if (video_mode != 0) {
             break;
@@ -646,7 +680,7 @@ capture_backend_capture_h264(uint32_t timeout_ms,
         if (detail_buf && detail_size > 0) {
             snprintf(detail_buf, detail_size, "video_out_mode remained 0");
         }
-        goto cleanup;
+        goto fail;
     }
 
     uint32_t fw = kernel_get_fw_version();
@@ -655,11 +689,11 @@ capture_backend_capture_h264(uint32_t timeout_ms,
 
     rc = -1;
     for (int attempt = 0; attempt < 25; ++attempt) {
-        rc = g_api.av_open_video(&handle, config, 0);
+        rc = g_api.av_open_video(&s->handle, config, 0);
         if (rc == 0 || rc != AVCAP_ERR_NOT_ACTIVE || atomic_load(&g_ra_revoked)) {
             break;
         }
-        if (monotonic_ms() >= deadline) {
+        if (monotonic_ms() >= deadline_ms) {
             break;
         }
         usleep(40000);
@@ -669,33 +703,69 @@ capture_backend_capture_h264(uint32_t timeout_ms,
             build_h264_1080p_config(config, (uint32_t)video_mode, fw);
         }
     }
-    if (rc != 0 || handle == 0) {
+    if (rc != 0 || s->handle == 0) {
         status = (rc != 0) ? (uint32_t)rc : SHOT_ERR_INTERNAL;
         if (detail_buf && detail_size > 0) {
-            snprintf(detail_buf, detail_size, "OpenVideo rc=0x%08x mode=0x%x", status, (unsigned int)video_mode);
+            snprintf(detail_buf,
+                     detail_size,
+                     "OpenVideo rc=0x%08x mode=0x%x",
+                     status,
+                     (unsigned int)video_mode);
         }
-        goto cleanup;
+        goto fail;
     }
-    opened = true;
+    s->video_mode = video_mode;
+    s->opened = true;
 
-    rc = g_api.av_start(handle);
+    rc = g_api.av_start(s->handle);
     if (rc != 0) {
         status = (uint32_t)rc;
         if (detail_buf && detail_size > 0) {
             snprintf(detail_buf, detail_size, "Start rc=0x%08x", status);
         }
-        goto cleanup;
+        goto fail;
     }
-    started = true;
+    s->started = true;
 
-    uint8_t headers[512];
-    int headers_len = extract_h264_headers(handle, headers, sizeof(headers));
-    if (headers_len <= 0) {
-        status = (headers_len < 0) ? (uint32_t)headers_len : SHOT_ERR_INTERNAL;
+    s->headers_len = extract_h264_headers(s->handle, s->headers, sizeof(s->headers));
+    if (s->headers_len <= 0) {
+        status = (s->headers_len < 0) ? (uint32_t)s->headers_len : SHOT_ERR_INTERNAL;
         if (detail_buf && detail_size > 0) {
             snprintf(detail_buf, detail_size, "GetNonVclNalUnitStream rc=0x%08x", status);
         }
-        goto cleanup;
+        goto fail;
+    }
+
+    return SHOT_STATUS_OK;
+
+fail:
+    avcap_session_close(s);
+    return status;
+}
+
+uint32_t
+capture_backend_capture_h264(uint32_t timeout_ms,
+                             uint8_t **out_buf,
+                             size_t *out_len,
+                             char *detail_buf,
+                             size_t detail_size) {
+    avcap_session_t sess;
+    uint32_t status = SHOT_ERR_INTERNAL;
+    uint8_t *result_buf = NULL;
+    uint64_t deadline;
+    int rc;
+
+    *out_buf = NULL;
+    *out_len = 0;
+
+    if (timeout_ms < 1000U) {
+        timeout_ms = 1000U;
+    }
+    deadline = monotonic_ms() + (uint64_t)timeout_ms;
+
+    status = avcap_session_open(&sess, deadline, detail_buf, detail_size);
+    if (status != SHOT_STATUS_OK) {
+        return status;
     }
 
     uint8_t desc[0x70];
@@ -711,7 +781,7 @@ capture_backend_capture_h264(uint32_t timeout_ms,
         memset(desc, 0, sizeof(desc));
         put_u64(desc, 0, sizeof(desc));
 
-        rc = g_api.av_read_video(handle, frame_buf, AVCAP_FRAME_BUFFER_BYTES, desc, 1U);
+        rc = g_api.av_read_video(sess.handle, sess.frame_buf, AVCAP_FRAME_BUFFER_BYTES, desc, 1U);
         if (rc == AVCAP_ERR_AGAIN || rc == 0) {
             usleep(2000);
             continue;
@@ -723,7 +793,7 @@ capture_backend_capture_h264(uint32_t timeout_ms,
             }
             goto cleanup;
         }
-        if (annexb_has_nal_type(frame_buf, (size_t)rc, 5U)) {
+        if (annexb_has_nal_type(sess.frame_buf, (size_t)rc, 5U)) {
             frame_len = rc;
             break;
         }
@@ -737,8 +807,8 @@ capture_backend_capture_h264(uint32_t timeout_ms,
         goto cleanup;
     }
 
-    bool has_sps = annexb_has_nal_type(frame_buf, (size_t)frame_len, 7U);
-    size_t total_len = (size_t)frame_len + (has_sps ? 0U : (size_t)headers_len);
+    bool has_sps = annexb_has_nal_type(sess.frame_buf, (size_t)frame_len, 7U);
+    size_t total_len = (size_t)frame_len + (has_sps ? 0U : (size_t)sess.headers_len);
     result_buf = (uint8_t *)malloc(total_len);
     if (!result_buf) {
         status = SHOT_ERR_INTERNAL;
@@ -747,39 +817,263 @@ capture_backend_capture_h264(uint32_t timeout_ms,
 
     size_t off = 0;
     if (!has_sps) {
-        memcpy(result_buf, headers, (size_t)headers_len);
-        off = (size_t)headers_len;
+        memcpy(result_buf, sess.headers, (size_t)sess.headers_len);
+        off = (size_t)sess.headers_len;
     }
-    memcpy(result_buf + off, frame_buf, (size_t)frame_len);
+    memcpy(result_buf + off, sess.frame_buf, (size_t)frame_len);
 
     *out_buf = result_buf;
     *out_len = total_len;
     status = SHOT_STATUS_OK;
     if (detail_buf && detail_size > 0) {
-        snprintf(detail_buf, detail_size, "OK h264=%zu bytes mode=0x%x", total_len, (unsigned int)video_mode);
+        snprintf(detail_buf,
+                 detail_size,
+                 "OK h264=%zu bytes mode=0x%x",
+                 total_len,
+                 (unsigned int)sess.video_mode);
     }
 
 cleanup:
-    if (started) {
-        (void)g_api.av_stop(handle);
-    }
-    if (opened) {
-        (void)g_api.av_close(handle);
-    }
-    if (av_initialized) {
-        (void)g_api.av_terminate();
-    }
-    if (requested) {
-        (void)g_api.ra_request(AVCAP_RESOURCE_2K, "STOP", NULL, (int)getpid());
-    }
-    if (registered) {
-        (void)g_api.ra_unregister(AVCAP_RESOURCE_2K);
-    }
-    free(frame_buf);
+    avcap_session_close(&sess);
     if (status != SHOT_STATUS_OK) {
         free(result_buf);
         *out_buf = NULL;
         *out_len = 0;
+    }
+    return status;
+}
+
+static void
+check_stream_client_control(int client_fd,
+                            char *cmd_buf,
+                            size_t *cmd_len,
+                            size_t cmd_cap,
+                            bool *stop_requested,
+                            bool *client_closed) {
+    struct pollfd pfd;
+    pfd.fd = client_fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+
+    int pr = poll(&pfd, 1, 0);
+    if (pr < 0) {
+        if (errno != EINTR) {
+            *client_closed = true;
+        }
+        return;
+    }
+    if (pr == 0) {
+        return;
+    }
+
+    if (pfd.revents & POLLIN) {
+        char tmp[64];
+        for (;;) {
+            ssize_t n = recv(client_fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+            if (n > 0) {
+                for (ssize_t i = 0; i < n; ++i) {
+                    char c = tmp[i];
+                    if (c == '\n') {
+                        while (*cmd_len > 0 &&
+                               (cmd_buf[*cmd_len - 1] == '\r' || cmd_buf[*cmd_len - 1] == ' ')) {
+                            (*cmd_len)--;
+                        }
+                        cmd_buf[*cmd_len] = '\0';
+                        if (strcmp(cmd_buf, "STOP") == 0) {
+                            *stop_requested = true;
+                            return;
+                        }
+                        *cmd_len = 0;
+                    } else if (c != '\r') {
+                        if (*cmd_len + 1 < cmd_cap) {
+                            cmd_buf[(*cmd_len)++] = c;
+                        }
+                    }
+                }
+            } else if (n == 0) {
+                *client_closed = true;
+                return;
+            } else {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                }
+                if (errno == EINTR) {
+                    continue;
+                }
+                *client_closed = true;
+                return;
+            }
+        }
+    }
+
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        *client_closed = true;
+    }
+}
+
+uint32_t
+capture_backend_stream_h264(int client_fd,
+                            uint32_t max_sec,
+                            const volatile sig_atomic_t *running_flag,
+                            bool *header_sent,
+                            char *detail_buf,
+                            size_t detail_size) {
+    static const char k_stream_name[] = "avcap2_stream.h264";
+    avcap_session_t sess;
+    uint32_t status = SHOT_ERR_INTERNAL;
+    bool send_eos = false;
+    bool stop_requested = false;
+    bool client_closed = false;
+    bool got_first_idr = false;
+    size_t frames_sent = 0;
+    const char *reason = "done";
+
+    if (header_sent) {
+        *header_sent = false;
+    }
+    if (max_sec < 1U || max_sec > PS5_STREAM_MAX_SEC) {
+        if (detail_buf && detail_size > 0) {
+            snprintf(detail_buf, detail_size, "invalid max_sec=%u", max_sec);
+        }
+        return SHOT_ERR_INVALID_ARG;
+    }
+
+    uint64_t open_deadline = monotonic_ms() + 5000ULL;
+    status = avcap_session_open(&sess, open_deadline, detail_buf, detail_size);
+    if (status != SHOT_STATUS_OK) {
+        return status;
+    }
+
+    /* Send initial ShotHeader (data_len == 0 signals frame-by-frame stream mode) */
+    ShotHeader hdr;
+    hdr.magic = SHOT_HEADER_MAGIC;
+    hdr.status = SHOT_STATUS_OK;
+    hdr.format = (uint32_t)SHOT_FMT_H264;
+    hdr.filename_len = (uint32_t)(sizeof(k_stream_name) - 1U);
+    hdr.data_len = 0ULL;
+
+    if (header_sent) {
+        *header_sent = true;
+    }
+    if (photo_watcher_send_all(client_fd, &hdr, sizeof(hdr)) != 0 ||
+        photo_watcher_send_all(client_fd, k_stream_name, sizeof(k_stream_name) - 1U) != 0) {
+        status = SHOT_ERR_IO;
+        reason = "header_send_failed";
+        goto cleanup;
+    }
+
+    uint64_t watchdog_start_us = monotonic_us();
+    uint64_t pts_base_us = watchdog_start_us;
+    uint64_t max_us = (uint64_t)max_sec * 1000000ULL;
+    char cmd_buf[32];
+    size_t cmd_len = 0;
+    uint8_t desc[0x70];
+
+    for (;;) {
+        if (running_flag && !*running_flag) {
+            status = SHOT_STATUS_OK;
+            reason = "signal";
+            break;
+        }
+        if (atomic_load(&g_ra_revoked)) {
+            status = SHOT_ERR_PRIVILEGE;
+            reason = "ra_revoked";
+            break;
+        }
+
+        check_stream_client_control(
+            client_fd, cmd_buf, &cmd_len, sizeof(cmd_buf), &stop_requested, &client_closed);
+        if (stop_requested) {
+            send_eos = true;
+            status = SHOT_STATUS_OK;
+            reason = "client_stop";
+            break;
+        }
+        if (client_closed) {
+            status = SHOT_STATUS_OK;
+            reason = "client_eof";
+            break;
+        }
+
+        uint64_t now_us = monotonic_us();
+        if (now_us >= watchdog_start_us && (now_us - watchdog_start_us) >= max_us) {
+            send_eos = true;
+            status = SHOT_STATUS_OK;
+            reason = "watchdog";
+            break;
+        }
+
+        memset(desc, 0, sizeof(desc));
+        put_u64(desc, 0, sizeof(desc));
+
+        int rc = g_api.av_read_video(sess.handle, sess.frame_buf, AVCAP_FRAME_BUFFER_BYTES, desc, 1U);
+        if (rc == AVCAP_ERR_AGAIN || rc == 0) {
+            usleep(2000);
+            continue;
+        }
+        if (rc < 0 || (size_t)rc > AVCAP_FRAME_BUFFER_BYTES) {
+            status = (uint32_t)rc;
+            reason = "read_error";
+            break;
+        }
+
+        bool is_idr = annexb_has_nal_type(sess.frame_buf, (size_t)rc, 5U);
+        if (!got_first_idr) {
+            if (!is_idr) {
+                continue;
+            }
+            got_first_idr = true;
+            pts_base_us = monotonic_us();
+        }
+
+        now_us = monotonic_us();
+        uint64_t pts_us = (now_us >= pts_base_us) ? (now_us - pts_base_us) : 0ULL;
+        bool need_headers = is_idr && !annexb_has_nal_type(sess.frame_buf, (size_t)rc, 7U);
+        uint32_t total_len = (uint32_t)rc + (need_headers ? (uint32_t)sess.headers_len : 0U);
+
+        StreamFrameHeader fh;
+        fh.pts_us = pts_us;
+        fh.flags = is_idr ? STREAM_FLAG_IDR : 0U;
+        fh.data_len = total_len;
+
+        if (photo_watcher_send_all(client_fd, &fh, sizeof(fh)) != 0) {
+            status = SHOT_ERR_IO;
+            reason = "frame_hdr_send_failed";
+            break;
+        }
+        if (need_headers &&
+            photo_watcher_send_all(client_fd, sess.headers, (size_t)sess.headers_len) != 0) {
+            status = SHOT_ERR_IO;
+            reason = "sps_pps_send_failed";
+            break;
+        }
+        if (photo_watcher_send_all(client_fd, sess.frame_buf, (size_t)rc) != 0) {
+            status = SHOT_ERR_IO;
+            reason = "frame_data_send_failed";
+            break;
+        }
+        frames_sent++;
+    }
+
+    if (send_eos && !client_closed) {
+        uint64_t end_us = monotonic_us();
+        StreamFrameHeader eos;
+        eos.pts_us = (end_us >= pts_base_us) ? (end_us - pts_base_us) : 0ULL;
+        eos.flags = 0U;
+        eos.data_len = 0U;
+        (void)photo_watcher_send_all(client_fd, &eos, sizeof(eos));
+    }
+
+cleanup:
+    avcap_session_close(&sess);
+    if (detail_buf && detail_size > 0) {
+        snprintf(detail_buf,
+                 detail_size,
+                 "stream %s frames=%zu max_sec=%u rc=0x%08x",
+                 reason,
+                 frames_sent,
+                 max_sec,
+                 status);
     }
     return status;
 }

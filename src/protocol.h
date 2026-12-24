@@ -2,6 +2,7 @@
 #ifndef PS5_SHOTD_PROTOCOL_H
 #define PS5_SHOTD_PROTOCOL_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #define PS5_SHOTD_VERSION "0.1.0"
@@ -10,9 +11,12 @@
 #define PS5_SHOTD_DEFAULT_PORT 9095
 #endif
 
-#define PS5_SHOTD_DATA_DIR "/data/ps5-screen-mcp"
-#define PS5_PHOTO_ROOT     "/user/av_contents/photo"
-#define PS5_SHOTD_CHUNK_SIZE (64U * 1024U)
+#define PS5_SHOTD_DATA_DIR      "/data/ps5-screen-mcp"
+#define PS5_PHOTO_ROOT          "/user/av_contents/photo"
+#define PS5_SHOTD_CHUNK_SIZE    (64U * 1024U)
+#define PS5_STREAM_DEFAULT_SEC  30U
+#define PS5_STREAM_MAX_SEC      120U
+#define STREAM_FLAG_IDR         0x00000001U
 
 /* Little-endian magic integer 0x50533553 ("PS5S") */
 #define SHOT_HEADER_MAGIC 0x50533553U
@@ -60,5 +64,25 @@ typedef struct __attribute__((packed)) ShotHeader {
 } ShotHeader;
 
 _Static_assert(sizeof(ShotHeader) == 24, "ShotHeader must be exactly 24 bytes");
+
+/*
+ * Packed Little-Endian per-frame header sent after the initial ShotHeader
+ * (with data_len == 0) + filename in STREAM mode.
+ * data_len == 0 indicates clean End-Of-Stream (EOS).
+ */
+typedef struct __attribute__((packed)) StreamFrameHeader {
+    uint64_t pts_us;   /* Timestamp relative to stream start in microseconds (CLOCK_MONOTONIC) */
+    uint32_t flags;    /* Bit 0 (STREAM_FLAG_IDR) = 1 if frame contains an IDR NAL */
+    uint32_t data_len; /* H.264 Annex-B payload bytes following this header; 0 = EOS */
+} StreamFrameHeader;
+
+_Static_assert(sizeof(StreamFrameHeader) == 16, "StreamFrameHeader must be exactly 16 bytes");
+
+/*
+ * Parse optional <max_sec> argument for STREAM command.
+ * Empty/whitespace uses PS5_STREAM_DEFAULT_SEC.
+ * Accepts integers in [1, PS5_STREAM_MAX_SEC]; rejects anything else.
+ */
+bool shot_parse_stream_max_sec(const char *args, uint32_t *out_max_sec);
 
 #endif /* PS5_SHOTD_PROTOCOL_H */
