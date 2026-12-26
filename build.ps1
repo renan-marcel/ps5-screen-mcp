@@ -5,7 +5,7 @@
 param(
     [string]$Ps5Host,
     [int]$Port = 9021,
-    [string]$SdkRepo = (Join-Path $PSScriptRoot '..\ps5debug-NG'),
+    [string]$SdkRepo = (Join-Path $PSScriptRoot '..\PS5_PayloadSDK'),
     [switch]$AtualizarSdk
 )
 $ErrorActionPreference = 'Stop'
@@ -13,7 +13,7 @@ $sdk = Join-Path $PSScriptRoot '.cache\sdk.tar'
 if ($AtualizarSdk -or -not (Test-Path $sdk)) {
     New-Item -ItemType Directory -Force (Split-Path $sdk) | Out-Null
     $ref = (Get-Content (Join-Path $PSScriptRoot 'docker\sdk.ref')).Trim()   # mesmo commit usado no GitHub
-    git -C $SdkRepo -c core.autocrlf=false archive --format=tar -o $sdk "${ref}:ps5-payload-sdk"
+    git -C $SdkRepo -c core.autocrlf=false archive --format=tar -o $sdk "$ref"
     if ($LASTEXITCODE -ne 0) { throw "Não foi possível copiar o SDK de $SdkRepo." }
 }
 docker build --target out --output "type=local,dest=$PSScriptRoot" -f "$PSScriptRoot\docker\Dockerfile" $PSScriptRoot
