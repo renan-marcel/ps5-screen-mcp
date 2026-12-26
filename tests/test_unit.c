@@ -220,6 +220,14 @@ test_avcap_firmware_profiles(void) {
     assert(get_u64(buf, 0x000) == 0x2e8ULL);
     assert(get_u32(buf, 0x2a8) == mode && get_u32(buf, 0x2ac) == 2U);
 
+    /* 14.00 - 14.42 -> 0x2e8 (fw_1340_plus) */
+    AvcapFwProfile p140 = avcap_select_profile(0x14000000U);
+    AvcapFwProfile p1442 = avcap_select_profile(0x14420000U);
+    assert(strcmp(p140.name, "fw_1340_plus") == 0 && p140.record_size == 0x2e8U);
+    assert(strcmp(p1442.name, "fw_1340_plus") == 0 && p1442.record_size == 0x2e8U);
+    assert(avcap_build_h264_1080p_config(0x14420000U, mode, res, true, buf, sizeof(buf)) == 0x2e8U);
+    assert(avcap_hevc_needs_memory_reserve(0x14420000U, AVCAP_CODEC_HEVC) == true);
+
     /* Undersized buffer rejected cleanly */
     assert(avcap_build_h264_1080p_config(0x13600007U, mode, res, true, buf, 0x100U) == 0U);
     assert(avcap_build_h264_1080p_config(0x04030000U, mode, res, true, NULL, sizeof(buf)) == 0U);

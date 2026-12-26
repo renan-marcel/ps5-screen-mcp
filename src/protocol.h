@@ -5,7 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define PS5_SHOTD_VERSION "0.3.0"
+#define PS5_SHOTD_VERSION "0.3.1"
 
 #ifndef PS5_SHOTD_DEFAULT_PORT
 #define PS5_SHOTD_DEFAULT_PORT 9095
